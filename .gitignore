@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+.venv/
+.env
+outputs/
+*.pth
+*.dat
+*.npz
+*.tar.zst
+*.raw
+*.mp4
+.vscode/
+.DS_Store
