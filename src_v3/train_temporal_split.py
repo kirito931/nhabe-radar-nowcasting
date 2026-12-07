@@ -1,24 +1,4 @@
-"""
-================================================================================
-SRC_V3: KIỂM ĐỊNH TÁCH KHỐI THỜI GIAN (TEMPORAL SPLIT: TRAIN 2024 / TEST 2025)
-================================================================================
-Mục đích:
-- Kiểm chứng khả năng tổng quát hóa ngoài thời gian (zero temporal leakage) ở mốc +2h
-  (hoặc mốc bất kỳ): huấn luyện & chọn checkpoint hoàn toàn trên dữ liệu năm 2024
-  (Stratified K-Fold bên trong năm 2024), sau đó đánh giá mù trên toàn bộ tập dữ liệu
-  năm 2025 (unseen held-out test set).
-- Tái sử dụng nguyên vẹn kiến trúc ConvNeXt-B, tiền huấn luyện NOAA NEXRAD, Focal Loss,
-  Harmonic Early Stopping, Differential LR và Memmap Cache từ pipeline src_v3.
-
-CÁCH CHẠY:
-----------
-1. Chạy 10-Fold Train 2024 / Test 2025 (mốc +2h):
-   python src_v3/train_temporal_split.py --horizon 2h --run_all --skip_existing
-
-2. Chỉ tổng hợp kết quả sau khi đã chạy xong (hoặc kiểm tra tiến độ):
-   python src_v3/train_temporal_split.py --horizon 2h --eval_only
-================================================================================
-"""
+"""Strict temporal-block split validation (Train/Val 2024, Test 2025) for Nha Be radar nowcasting."""
 import argparse
 import gc
 import json
@@ -243,7 +223,7 @@ def train_single_temporal_fold(
         if default_nexrad_ckpt.exists():
             checkpoint_path = str(default_nexrad_ckpt)
         else:
-            print(f"[Thông báo] Chưa có checkpoint NEXRAD ({default_nexrad_ckpt.name}). Fallback về ImageNet-22k.")
+            print(f"[WARN] NEXRAD checkpoint not found ({default_nexrad_ckpt.name}); falling back to in22k.")
             pretrained_mode = "in22k"
 
     df_2024, df_2025 = prepare_temporal_dataframes(horizon=horizon, metadata_csv=metadata_csv)
@@ -254,20 +234,23 @@ def train_single_temporal_fold(
     train_df = df_2024.iloc[train_idx].reset_index(drop=True)
     val_df = df_2024.iloc[val_idx].reset_index(drop=True)
 
-    print("\n" + "=" * 80)
-    print(f"[TEMPORAL SPLIT 2024->2025] FOLD {fold_idx}/{k - 1} (MỐC +{horizon}) TRÊN: {device}")
-    print(f"-> Train 2024 (9/10): {len(train_df):,} | Val 2024 (1/10): {len(val_df):,} | Test 2025 (Unseen): {len(df_2025):,}")
-    print(f"-> Thư mục lưu      : {save_path}")
-    print(f"-> Pretrained       : {pretrained_mode.upper()} | Early Stop: {early_stop_metric.upper()} (patience={patience})")
-    print(f"-> Loss             : {loss_type.upper()} | Effective Batch: {batch_size * accum_steps} ({batch_size}x{accum_steps})")
-    print("=" * 80)
+    print(
+        f"\n[INFO] Temporal split (2024->2025) | fold {fold_idx}/{k - 1} (+{horizon}) | device={device} | "
+        f"train2024={len(train_df):,}, val2024={len(val_df):,}, test2025={len(df_2025):,}"
+    )
+    print(
+        f"[INFO] mode={pretrained_mode} | stop={early_stop_metric}(p={patience}) | loss={loss_type} | "
+        f"batch={batch_size}x{accum_steps} | out={save_path}"
+    )
 
     train_loader = _make_loader(train_df, is_train=True, batch_size=batch_size, num_workers=num_workers)
     val_loader = _make_loader(val_df, is_train=False, batch_size=batch_size, num_workers=num_workers)
     test_loader = _make_loader(df_2025, is_train=False, batch_size=batch_size, num_workers=num_workers)
 
     if getattr(train_loader.dataset, "use_memmap", False):
-        print(f"-> [Memmap Cache] Đã kích hoạt cho Train/Val 2024 và Test 2025 (num_workers={num_workers}).")
+        print(f"[INFO] Memmap cache enabled (num_workers={num_workers})")
+    else:
+        print(f"[INFO] Reading PPI PNGs from disk (num_workers={num_workers})")
 
     class_weights = compute_smoothed_class_weights(train_df, target_col="target_int").to(device)
 
@@ -426,11 +409,10 @@ def train_single_temporal_fold(
         )
 
         if early_stopper.early_stop:
-            print(f"\n-> [Early Stopping] Dừng sớm tại epoch {epoch} ({early_stop_metric.upper()}).")
+            print(f"[INFO] Early stopping triggered at epoch {epoch} ({early_stop_metric}).")
             break
 
-    # --- ĐÁNH GIÁ MÙ TRÊN NĂM 2025 VỚI BEST CHECKPOINT ---
-    print(f"-> Đang nạp checkpoint tốt nhất ({best_ckpt_path.name}) để suy luận trên Test 2025...")
+    print(f"[INFO] Evaluating best checkpoint ({best_ckpt_path.name}) on Test 2025...")
     state_dict = torch.load(best_ckpt_path, map_location=device, weights_only=True)
     model.load_state_dict(state_dict)
     test2025_targets, test2025_probs = _predict_loader(model, test_loader, device)
@@ -448,16 +430,12 @@ def train_single_temporal_fold(
     )
 
     total_min = (time.time() - start_time) / 60.0
-    print("\n" + "=" * 80)
-    print(f"HOÀN THÀNH TEMPORAL FOLD {fold_idx} TRONG {total_min:.1f} phút")
-    print(f"-> Val 2024 : Acc = {best_val_acc:.2f}% | Macro F1 (5L) = {best_val_f1:.2f}% | Harmonic = {best_val_harmonic:.2f}%")
     print(
-        f"-> Test 2025: Acc = {test_metrics['accuracy']:.2f}% | "
-        f"Macro F1 (4L) = {test_metrics['macro_f1_4']:.2f}% | "
-        f"Macro F1 (5L) = {test_metrics['macro_f1_5']:.2f}% | "
-        f"Heavy+ CSI = {test_metrics['heavy_csi']:.2f}%"
+        f"[INFO] Fold {fold_idx} done in {total_min:.1f}m | "
+        f"Val2024(acc={best_val_acc:.2f}%, f1={best_val_f1:.2f}%, h={best_val_harmonic:.2f}%) | "
+        f"Test2025(acc={test_metrics['accuracy']:.2f}%, mf1_4={test_metrics['macro_f1_4']:.2f}%, "
+        f"mf1_5={test_metrics['macro_f1_5']:.2f}%, heavy_csi={test_metrics['heavy_csi']:.2f}%)"
     )
-    print("=" * 80)
 
     del model, optimizer, scheduler, scaler, criterion, train_loader, val_loader, test_loader
     gc.collect()
@@ -541,42 +519,51 @@ def summarize_results(
     with open(out_json, "w", encoding="utf-8") as f:
         json.dump(summary, f, indent=2, ensure_ascii=False)
 
-    print("\n" + "#" * 80)
-    print(f"# TỔNG HỢP TEMPORAL SPLIT (TRAIN 2024 -> TEST 2025, MỐC +{horizon}, {len(per_fold_records)}/{k} FOLDS)")
-    print("#" * 80)
-    print(f"Số mẫu Pool 2024 : {len(df_2024):,} | Số mẫu Test 2025 : {len(df_2025):,}")
-    print("\n[1] Trung bình từng Fold trên Test 2025 (Mean ± Std):")
-    print(f"  - Accuracy      : {mean_std['accuracy']['mean']:.2f}% ± {mean_std['accuracy']['std']:.2f}%")
-    print(f"  - Macro F1 (4L) : {mean_std['macro_f1_4']['mean']:.2f}% ± {mean_std['macro_f1_4']['std']:.2f}%")
-    print(f"  - Macro F1 (5L) : {mean_std['macro_f1_5']['mean']:.2f}% ± {mean_std['macro_f1_5']['std']:.2f}%")
-    print(f"  - Heavy+ CSI    : {mean_std['heavy_csi']['mean']:.2f}% ± {mean_std['heavy_csi']['std']:.2f}%")
-    print(f"  - Heavy+ POD    : {mean_std['heavy_pod']['mean']:.2f}% ± {mean_std['heavy_pod']['std']:.2f}%")
-    print(f"  - Heavy+ FAR    : {mean_std['heavy_far']['mean']:.2f}% ± {mean_std['heavy_far']['std']:.2f}%")
-    print(f"  - Heavy+ HSS    : {mean_std['heavy_hss']['mean']:.4f} ± {mean_std['heavy_hss']['std']:.4f}")
+    print(f"\n[INFO] Temporal split summary (2024->2025, +{horizon}, {len(per_fold_records)}/{k} folds)")
+    print(f"Samples: Pool2024={len(df_2024):,} | Test2025={len(df_2025):,}")
+    print("\n[1] Per-fold mean +/- std on Test 2025:")
+    print(f"  Accuracy      : {mean_std['accuracy']['mean']:.2f}% +/- {mean_std['accuracy']['std']:.2f}%")
+    print(f"  Macro F1 (4L) : {mean_std['macro_f1_4']['mean']:.2f}% +/- {mean_std['macro_f1_4']['std']:.2f}%")
+    print(f"  Macro F1 (5L) : {mean_std['macro_f1_5']['mean']:.2f}% +/- {mean_std['macro_f1_5']['std']:.2f}%")
+    print(f"  Heavy+ CSI    : {mean_std['heavy_csi']['mean']:.2f}% +/- {mean_std['heavy_csi']['std']:.2f}%")
+    print(f"  Heavy+ POD    : {mean_std['heavy_pod']['mean']:.2f}% +/- {mean_std['heavy_pod']['std']:.2f}%")
+    print(f"  Heavy+ FAR    : {mean_std['heavy_far']['mean']:.2f}% +/- {mean_std['heavy_far']['std']:.2f}%")
+    print(f"  Heavy+ HSS    : {mean_std['heavy_hss']['mean']:.4f} +/- {mean_std['heavy_hss']['std']:.4f}")
 
-    print("\n[2] Ensemble trung bình xác suất các Folds trên Test 2025:")
-    print(f"  - Accuracy      : {ensemble_metrics['accuracy']:.2f}%")
-    print(f"  - Macro F1 (4L) : {ensemble_metrics['macro_f1_4']:.2f}%")
-    print(f"  - Macro F1 (5L) : {ensemble_metrics['macro_f1_5']:.2f}%")
+    print("\n[2] Fold-probability ensemble on Test 2025:")
+    print(f"  Accuracy      : {ensemble_metrics['accuracy']:.2f}%")
+    print(f"  Macro F1 (4L) : {ensemble_metrics['macro_f1_4']:.2f}%")
+    print(f"  Macro F1 (5L) : {ensemble_metrics['macro_f1_5']:.2f}%")
     print(
-        f"  - Heavy+ CSI    : {ensemble_metrics['heavy_csi']:.2f}% | "
+        f"  Heavy+ CSI    : {ensemble_metrics['heavy_csi']:.2f}% | "
         f"POD: {ensemble_metrics['heavy_pod']:.2f}% | "
         f"FAR: {ensemble_metrics['heavy_far']:.2f}% | "
         f"HSS: {ensemble_metrics['heavy_hss']:.4f}"
     )
 
     if persistence_metrics is not None:
-        print(f"\n[3] Persistence Baseline trên Test 2025 (N = {persistence_metrics['n_samples']:,}):")
-        print(f"  - Accuracy      : {persistence_metrics['accuracy']:.2f}%")
+        print(f"\n[3] Persistence baseline on Test 2025 (N={persistence_metrics['n_samples']:,}):")
+        print(f"  Accuracy      : {persistence_metrics['accuracy']:.2f}%")
         print(
-            f"  - Heavy+ CSI    : {persistence_metrics['heavy_csi']:.2f}% | "
+            f"  Heavy+ CSI    : {persistence_metrics['heavy_csi']:.2f}% | "
             f"POD: {persistence_metrics['heavy_pod']:.2f}% | "
             f"FAR: {persistence_metrics['heavy_far']:.2f}% | "
             f"HSS: {persistence_metrics['heavy_hss']:.4f}"
         )
+        d_acc = ensemble_metrics["accuracy"] - persistence_metrics["accuracy"]
+        d_csi = ensemble_metrics["heavy_csi"] - persistence_metrics["heavy_csi"]
+        d_far = ensemble_metrics["heavy_far"] - persistence_metrics["heavy_far"]
+        acc_cmp = "outperforms" if d_acc > 0 else ("matches" if d_acc == 0 else "trails")
+        csi_cmp = "outperforms" if d_csi > 0 else ("matches" if d_csi == 0 else "trails")
+        far_cmp = "lower than" if d_far < 0 else ("matches" if d_far == 0 else "higher than")
+        print(
+            f"[INFO] Ensemble vs Persistence: Acc {d_acc:+.2f}% ({acc_cmp}), "
+            f"Heavy+ CSI {d_csi:+.2f}% ({csi_cmp}), Heavy+ FAR {d_far:+.2f}% ({far_cmp})"
+        )
+    else:
+        print("\n[WARN] Persistence baseline unavailable (missing label_0h column).")
 
-    print(f"\n-> Đã lưu báo cáo tổng hợp tại: {out_json}")
-    print("#" * 80)
+    print(f"\n[INFO] Saved temporal summary: {out_json}")
     return summary
 
 
@@ -607,7 +594,7 @@ def run_all_temporal_folds(
         hist = save_path / f"history_temporal_fold_{fold}.csv"
         preds = save_path / f"preds_temporal_fold_{fold}.npz"
         if skip_existing and ckpt.exists() and hist.exists() and preds.exists():
-            print(f"-> [Skip Fold {fold}] Đã hoàn tất trước đó tại {save_path}. Bỏ qua!")
+            print(f"[INFO] Skipping fold {fold} (existing artifacts in {save_path})")
             continue
 
         train_single_temporal_fold(

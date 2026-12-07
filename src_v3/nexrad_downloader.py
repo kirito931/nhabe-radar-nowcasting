@@ -1,25 +1,4 @@
-"""
-================================================================================
-SRC_V3: TẢI & TIỀN XỬ LÝ DỮ LIỆU NOAA NEXRAD LEVEL II QUY MÔ LỚN (AWS OPEN DATA)
-================================================================================
-Cải tiến phiên bản V2 (đồng nhất 100% miền dữ liệu & nhãn với trạm Nhà Bè + tối ưu đa luồng):
-1. Đồng bộ công thức X_label chuẩn preprocess_pipeline.py:
-   - Giữ toàn bộ gate phản xạ hợp lệ không bị mask (không cắt ngưỡng >= 0 dBZ),
-     giới hạn cự ly <= 300.0 km (tương ứng Long Range 299.4 km của trạm Nhà Bè).
-2. Đồng bộ chuẩn hiển thị PPI 224x224 RGB:
-   - Sweep 0 (0.5 độ), thang màu NWSRef với vmin=-10, vmax=70, xlim/ylim=(-150, 150) km.
-3. Khớp nhãn tương lai theo đúng hạn dự báo (+0h, +1h, +2h) giống Nhà Bè:
-   - Chuỗi 4 khung liên tiếp -> dự báo trạng thái thời tiết sau +2h (kèm +0h, +1h).
-4. Đường ống hiệu năng cao + Auto-Resume:
-   - Tải AWS S3 đa luồng (threads=12) chạy gối đầu (prefetch) song song với
-     ProcessPoolExecutor cố định đọc duy nhất Sweep 0 (scans=[0], include_fields=['reflectivity']).
-   - Xóa file RAW ngay sau khi kết xuất PNG, lưu checkpoint sau mỗi lô.
-
-VÍ DỤ CHẠY:
------------
-python src_v3/nexrad_downloader.py --preset tropical_medium --stride 2 --workers 8 --threads 12
-================================================================================
-"""
+"""Download NOAA NEXRAD Level II scans from AWS S3, compute X_label, and export 224x224 PPI images."""
 import argparse
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from datetime import datetime, timedelta
@@ -46,7 +25,7 @@ LABEL_MAPPING = {
     "Very heavy rain": 4,
 }
 
-# Bộ ngày đa trạm nhiệt đới (4 trạm x 11 ngày = 44 station-days -> ~11.000-12.500 quét -> ~5.500-6.500 chuỗi)
+# Medium multi-station tropical schedule (4 stations x 11 days)
 TROPICAL_MEDIUM_SCHEDULE: Dict[str, List[str]] = {
     "TJUA": [
         "2024-08-13", "2024-08-14", "2024-08-15", "2024-08-16",
@@ -72,64 +51,55 @@ TROPICAL_MEDIUM_SCHEDULE: Dict[str, List[str]] = {
     ],
 }
 
-# Bộ ngày SIÊU LỚN đa trạm nhiệt đới (6 trạm x 36 ngày = 216 station-days -> ~60.000-65.000 quét -> ~30.000-35.000 chuỗi)
-# Tự động kế thừa toàn bộ 12.054 ảnh đã tải ở outputs/nexrad_v2, chỉ tải tiếp các ngày mới
+# Extended multi-station tropical/coastal schedule (6 stations x 36 days)
 TROPICAL_XLARGE_SCHEDULE: Dict[str, List[str]] = {
-    # 1. San Juan, Puerto Rico (Bão Ernesto 2024, Erin 2025, Tropical waves mùa hè)
+    # TJUA: San Juan, Puerto Rico
     "TJUA": [
-        # 11 ngày cũ đã có sẵn:
         "2024-08-13", "2024-08-14", "2024-08-15", "2024-08-16",
         "2025-08-01", "2025-08-02", "2025-08-14", "2025-08-15",
         "2025-08-16", "2025-09-05", "2025-09-06",
-        # 25 ngày bổ sung mới:
         "2024-08-10", "2024-08-11", "2024-08-12", "2024-08-17", "2024-08-18", "2024-08-19",
         "2024-08-20", "2024-09-01", "2024-09-02", "2024-09-03", "2024-09-15", "2024-09-16",
         "2024-09-17", "2024-09-18", "2025-08-03", "2025-08-04", "2025-08-05", "2025-08-06",
         "2025-08-07", "2025-08-08", "2025-08-17", "2025-08-18", "2025-09-01", "2025-09-02",
         "2025-09-07",
     ],
-    # 2. Miami, Florida (Bão Helene 2024, Milton 2024, đối lưu mùa mưa ẩm Florida)
+    # KAMX: Miami, Florida
     "KAMX": [
-        # 11 ngày cũ đã có sẵn:
         "2024-09-25", "2024-09-26", "2024-09-27",
         "2024-10-08", "2024-10-09", "2024-10-10",
         "2025-07-15", "2025-07-16", "2025-08-01",
         "2025-08-02", "2025-08-20",
-        # 25 ngày bổ sung mới:
         "2024-08-03", "2024-08-04", "2024-08-05", "2024-08-06", "2024-09-20", "2024-09-21",
         "2024-09-22", "2024-09-23", "2024-09-24", "2024-09-28", "2024-09-29", "2024-09-30",
         "2024-10-01", "2024-10-02", "2024-10-03", "2024-10-04", "2024-10-05", "2024-10-06",
         "2024-10-07", "2025-07-10", "2025-07-11", "2025-07-12", "2025-07-17", "2025-07-18",
         "2025-08-21",
     ],
-    # 3. Key West, Florida (Dông biển đối lưu mạnh, rìa bão Vịnh Mexico)
+    # KBYX: Key West, Florida
     "KBYX": [
-        # 11 ngày cũ đã có sẵn:
         "2024-09-25", "2024-09-26", "2024-09-27",
         "2024-10-08", "2024-10-09", "2024-10-10",
         "2025-08-05", "2025-08-06", "2025-08-07",
         "2025-09-12", "2025-09-13",
-        # 25 ngày bổ sung mới:
         "2024-08-01", "2024-08-02", "2024-08-03", "2024-08-04", "2024-09-20", "2024-09-21",
         "2024-09-22", "2024-09-23", "2024-09-24", "2024-09-28", "2024-09-29", "2024-09-30",
         "2024-10-01", "2024-10-02", "2024-10-03", "2024-10-04", "2024-10-05", "2024-10-06",
         "2024-10-07", "2024-10-11", "2024-10-12", "2025-08-08", "2025-08-09", "2025-09-10",
         "2025-09-11",
     ],
-    # 4. Guam, Tây Thái Bình Dương (Xoáy thuận nhiệt đới, gió mùa ẩm xích đạo)
+    # PGUA: Guam
     "PGUA": [
-        # 11 ngày cũ đã có sẵn:
         "2024-09-09", "2024-09-10", "2024-09-11", "2024-09-12",
         "2025-08-01", "2025-08-02", "2025-08-03",
         "2025-09-10", "2025-09-11", "2025-10-05", "2025-10-06",
-        # 25 ngày bổ sung mới:
         "2024-09-01", "2024-09-02", "2024-09-03", "2024-09-04", "2024-09-05", "2024-09-06",
         "2024-09-07", "2024-09-08", "2024-09-13", "2024-09-14", "2024-09-15", "2024-09-16",
         "2024-10-01", "2024-10-02", "2024-10-03", "2024-10-04", "2024-10-07", "2024-10-08",
         "2025-08-04", "2025-08-05", "2025-08-06", "2025-09-01", "2025-09-02", "2025-10-07",
         "2025-10-08",
     ],
-    # 5. Houston / Galveston, Texas (Bão Beryl 2024, Francine 2024, áp thấp Vịnh Mexico)
+    # KHGX: Houston / Galveston, Texas
     "KHGX": [
         "2024-07-06", "2024-07-07", "2024-07-08", "2024-07-09", "2024-07-10", "2024-07-11",
         "2024-07-20", "2024-07-21", "2024-07-22", "2024-07-23", "2024-07-24", "2024-08-15",
@@ -138,7 +108,7 @@ TROPICAL_XLARGE_SCHEDULE: Dict[str, List[str]] = {
         "2025-06-16", "2025-06-17", "2025-06-18", "2025-07-05", "2025-07-06", "2025-07-07",
         "2025-07-08", "2025-07-09", "2025-07-10", "2025-08-10", "2025-08-11", "2025-08-12",
     ],
-    # 6. Tampa Bay, Florida (Thủ phủ dông sét Bắc Mỹ, Bão Debby, bão Helene, dông nhiệt chiều)
+    # KTBW: Tampa Bay, Florida
     "KTBW": [
         "2024-08-03", "2024-08-04", "2024-08-05", "2024-08-06", "2024-08-07", "2024-08-08",
         "2024-08-09", "2024-09-23", "2024-09-24", "2024-09-25", "2024-09-26", "2024-09-27",
@@ -291,7 +261,7 @@ def _download_batch(conn, batch, raw_temp_dir: Path, threads: int):
     try:
         return conn.download(batch, str(raw_temp_dir), threads=threads)
     except Exception as e:
-        print(f"   [Cảnh báo] Lỗi tải lô AWS S3: {e}", flush=True)
+        print(f"[WARN] AWS S3 batch download failed: {e}", flush=True)
         return None
 
 
@@ -321,13 +291,10 @@ def download_station_dates(
             if png_full.exists():
                 existing_records[row["filename"]] = row
 
-    print("=" * 80, flush=True)
-    print(f"[NEXRAD V2] TRẠM {station} | Số ngày: {len(date_list)} | Đã có sẵn: {len(existing_records)} ảnh", flush=True)
-    print("=" * 80, flush=True)
+    print(f"\n[INFO] Station {station} | days={len(date_list)} | existing={len(existing_records)}", flush=True)
 
     conn = nexradaws.NexradAwsInterface()
 
-    # Thu thập danh sách toàn bộ file pending của tất cả ngày trước để chạy gối đầu liền mạch
     all_pending = []
     for date_str in date_list:
         dt = datetime.strptime(date_str, "%Y-%m-%d")
@@ -336,7 +303,7 @@ def download_station_dates(
         try:
             avail = conn.get_avail_scans_in_range(start, end, station)
         except Exception as e:
-            print(f"-> [{station} {date_str}] Lỗi truy vấn AWS S3: {e}", flush=True)
+            print(f"[WARN] {station} {date_str}: S3 query failed ({e})", flush=True)
             continue
 
         valid_scans = [s for s in avail if not s.filename.endswith("_MDM")]
@@ -347,18 +314,18 @@ def download_station_dates(
                 continue
             all_pending.append(s)
             new_cnt += 1
-        print(f"-> [{station} {date_str}] AWS có {len(valid_scans):3d} quét | Cần tải mới: {new_cnt:3d}", flush=True)
+        print(f"  {station} {date_str}: available={len(valid_scans):3d}, pending={new_cnt:3d}", flush=True)
 
     if max_scans is not None:
         need_more = max(0, max_scans - len(existing_records))
         all_pending = all_pending[:need_more]
 
     if not all_pending:
-        print(f"-> Trạm {station}: Đã có đủ {len(existing_records)} ảnh, bỏ qua tải mới.", flush=True)
+        print(f"[INFO] {station}: all {len(existing_records)} scans already cached.", flush=True)
         return scans_csv
 
     batches = [all_pending[i : i + batch_size] for i in range(0, len(all_pending), batch_size)]
-    print(f"-> Tổng cộng cần xử lý: {len(all_pending)} quét ({len(batches)} lô, prefetch S3 song song)...", flush=True)
+    print(f"[INFO] {station}: processing {len(all_pending)} scans in {len(batches)} batches", flush=True)
 
     done_pending = 0
     with ThreadPoolExecutor(max_workers=1) as dl_pool:
@@ -414,8 +381,8 @@ def download_station_dates(
 
             dt_sec = time.time() - t_batch
             print(
-                f"   [{station}] Lô {idx+1:3d}/{len(batches):3d} ({done_pending:4d}/{len(all_pending):4d}) "
-                f"+{added:2d} ảnh PPI ({dt_sec:4.1f}s) | Tổng trạm: {len(existing_records)}",
+                f"  [{station}] batch {idx+1:3d}/{len(batches):3d} ({done_pending:4d}/{len(all_pending):4d}) "
+                f"+{added:2d} ({dt_sec:4.1f}s) | total={len(existing_records)}",
                 flush=True,
             )
 
@@ -432,8 +399,10 @@ def download_station_dates(
             .reset_index(drop=True)
         )
         df_final.to_csv(scans_csv, index=False)
-        print(f"-> Hoàn tất trạm {station}: {len(df_final)} ảnh PPI -> {scans_csv.name}", flush=True)
+        print(f"[INFO] {station}: saved {len(df_final)} scans -> {scans_csv.name}", flush=True)
         print(df_final["weather_class"].value_counts().to_string(), flush=True)
+    else:
+        print(f"[WARN] {station}: no valid scans saved.", flush=True)
     return scans_csv
 
 
@@ -538,37 +507,33 @@ def merge_station_datasets(
             target_horizon_hours=target_horizon_hours,
         )
         if len(st_df) > 0:
-            print(f"-> Trạm {st}: đóng góp {len(st_df)} chuỗi (mục tiêu +{target_horizon_hours}h)", flush=True)
+            print(f"[INFO] {st}: {len(st_df)} sequences (+{target_horizon_hours}h)", flush=True)
             dfs.append(st_df)
         else:
-            print(f"-> [Cảnh báo] Trạm {st} chưa tạo được chuỗi hợp lệ nào.", flush=True)
+            print(f"[WARN] {st}: 0 valid sequences.", flush=True)
 
     if not dfs:
-        raise RuntimeError("Không có chuỗi NEXRAD hợp lệ nào để gộp!")
+        raise RuntimeError("No valid NEXRAD sequences to merge.")
 
     master = pd.concat(dfs, ignore_index=True)
     master.insert(0, "global_id", range(1, len(master) + 1))
     out_csv.parent.mkdir(parents=True, exist_ok=True)
     master.to_csv(out_csv, index=False)
 
-    print("\n" + "=" * 80, flush=True)
-    print(f"HOÀN THÀNH ĐÓNG GÓI MASTER DATASET NEXRAD V2: {out_csv}", flush=True)
-    print(f"-> Tổng số chuỗi 4 ảnh hợp lệ : {len(master)}", flush=True)
-    print(f"-> Số trạm đóng góp          : {master['station'].nunique()} ({', '.join(master['station'].unique())})", flush=True)
-    print(f"\nPhân bố 5 lớp mục tiêu (+{target_horizon_hours}h):", flush=True)
+    print(f"\n[INFO] Merged NEXRAD dataset: {out_csv} ({len(master)} sequences, {master['station'].nunique()} stations: {', '.join(master['station'].unique())})", flush=True)
+    print(f"Target distribution (+{target_horizon_hours}h):", flush=True)
     vc = master["target_class_name"].value_counts()
     for name, cnt in vc.items():
-        print(f"   - {name:16s}: {cnt:5d} ({cnt / len(master) * 100:5.2f}%)", flush=True)
+        print(f"  {name:16s}: {cnt:5d} ({cnt / len(master) * 100:5.2f}%)", flush=True)
     if "label_0h" in master.columns:
-        print("\nPhân bố tham chiếu (+0h):", flush=True)
+        print("\nReference distribution (+0h):", flush=True)
         print(master["label_0h"].value_counts().to_string(), flush=True)
-    print("=" * 80, flush=True)
     return out_csv
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Tải và đóng gói dữ liệu NOAA NEXRAD V2 chuẩn hóa theo Nhà Bè")
-    parser.add_argument("--preset", type=str, default="tropical_xlarge", choices=["tropical_medium", "tropical_xlarge"], help="Bộ lịch đa trạm thiết kế sẵn (tropical_xlarge: ~30.000-35.000 chuỗi)")
+    parser = argparse.ArgumentParser(description="Download and preprocess NOAA NEXRAD Level II scans")
+    parser.add_argument("--preset", type=str, default="tropical_xlarge", choices=["tropical_medium", "tropical_xlarge"], help="Predefined multi-station schedule")
     parser.add_argument("--station", type=str, default="TJUA", help="Mã 1 trạm nếu không dùng --preset")
     parser.add_argument("--dates", nargs="+", default=["2024-08-14"], help="Danh sách ngày YYYY-MM-DD nếu chạy 1 trạm")
     parser.add_argument("--batch_size", type=int, default=24, help="Số file tải song song mỗi lô AWS S3")

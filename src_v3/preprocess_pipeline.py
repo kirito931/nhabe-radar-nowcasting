@@ -1,26 +1,4 @@
-"""
-================================================================================
-SRC_V3: PIPELINE TIỀN XỬ LÝ & ĐÓNG GÓI DỮ LIỆU ĐA NĂM (2024 - 2025)
-TRẠM RADAR THỜI TIẾT ĐOPPLER NHÀ BÈ - TỰ ĐỘNG HÓA SONG SONG ĐA TIẾN TRÌNH
-================================================================================
-Mục đích:
-- Tự động hóa toàn diện quy trình xử lý dữ liệu lớn (Big Data) từ file nhị phân SIGMET RAW
-  cho toàn bộ 24 tháng (2 năm 2024 và 2025 - hơn 207.000 lần quét radar).
-- Tối ưu hóa hiệu năng cao (High Performance Multi-processing):
-    + Gom gộp Bước 1 (Lập chỉ mục) và Bước 3 (Tính X_label & Phân lớp thời tiết) thành
-      1 LẦN ĐỌC DUY NHẤT (Single-Pass), giảm 50% thời gian đọc đĩa I/O.
-    + Xử lý song song đa tiến trình CPU (ProcessPoolExecutor) cho cả Indexing và Export PPI.
-    + Tự động phát hiện và bỏ qua các tháng/ảnh đã xử lý trước đó (Resume an toàn).
-- 5 Bước chuẩn hóa khí tượng nghiêm ngặt:
-    1. BƯỚC 1: Lập chỉ mục & Phân loại quét Long/Short Range + Tính X_label & Gán nhãn 5 cấp độ.
-    2. BƯỚC 2: Gom nhóm chuỗi thời gian 4 ảnh liên tiếp (Temporal Grouping 3'-7'-3' phút).
-    3. BƯỚC 3: Đồng bộ & Kiểm tra tính toàn vẹn nhãn quét khí tượng.
-    4. BƯỚC 4: Ánh xạ 4 mốc dự báo tương lai (+0h, +1h, +2h, +3h) & Tạo Dataset từng tháng.
-    5. HỢP NHẤT: Ghép toàn bộ các tháng thành Master Dataset `dataset_2024_2025_all.csv`.
-    6. BƯỚC 5: Kết xuất ảnh radar PPI 224x224 RGB Sweep 0 chuẩn màu khí tượng NWSRef.
-    7. BƯỚC 6 (Tùy chọn): Đóng gói memmap cache uint8 sẵn sàng cho huấn luyện siêu tốc.
-================================================================================
-"""
+"""Multi-process SIGMET RAW preprocessing pipeline: indexing, X_label calculation, 4-frame grouping, and PPI export."""
 from concurrent.futures import ProcessPoolExecutor
 from datetime import datetime, timedelta
 import argparse
@@ -62,9 +40,7 @@ DEFAULT_RAW_DIRS = [
 ]
 
 
-# ==============================================================================
-# CÁC HÀM XỬ LÝ KHÍ TƯỢNG ĐỘC LẬP (PICKLABLE CHO MULTIPROCESSING TRÊN WINDOWS)
-# ==============================================================================
+# Picklable radar processing helpers for multiprocessing
 
 def parse_filename_timestamp(filename: str) -> Optional[datetime]:
     """
@@ -266,9 +242,7 @@ def _worker_export_single_ppi(task_args: Tuple[str, str, float]) -> bool:
         return False
 
 
-# ==============================================================================
-# BỘ TỰ ĐỘNG KHÁM PHÁ THƯ MỤC DỮ LIỆU
-# ==============================================================================
+# RAW folder discovery
 
 def discover_raw_folders(search_dirs: Optional[List[Path]] = None) -> Dict[str, Path]:
     """
@@ -301,9 +275,7 @@ def discover_raw_folders(search_dirs: Optional[List[Path]] = None) -> Dict[str, 
     return dict(sorted(found_folders.items()))
 
 
-# ==============================================================================
-# BƯỚC 1 & 3: LẬP CHỈ MỤC & GÁN NHÃN 1 LẦN DUY NHẤT (SINGLE-PASS MULTIPROCESSING)
-# ==============================================================================
+# Single-pass indexing and X_label computation
 
 def index_and_label_single_month(
     month_key: str,
@@ -319,18 +291,17 @@ def index_and_label_single_month(
     labels_csv = METADATA_DIR / f"scan_labels_{month_key}.csv"
 
     if index_csv.exists() and labels_csv.exists() and not force:
-        print(f"[{month_key}] Chỉ mục & nhãn quét đã tồn tại ({index_csv.name}), bỏ qua.")
+        print(f"[INFO] [{month_key}] Existing index/labels found ({index_csv.name}), skipping.")
         return index_csv, labels_csv
 
-    print(f"\n[{month_key}] BẮT ĐẦU QUÉT, LẬP CHỈ MỤC & TÍNH X_LABEL CHO THÁNG {month_key} ({raw_folder.name})...")
+    print(f"\n[INFO] [{month_key}] Indexing and labeling {raw_folder.name}...")
     raw_files = sorted(list(raw_folder.glob("*/*.RAW*")))
     total_files = len(raw_files)
     if total_files == 0:
-        # Thử tìm trực tiếp ở cấp thư mục hiện tại
         raw_files = sorted(list(raw_folder.glob("*.RAW*")))
         total_files = len(raw_files)
 
-    print(f"-> Phát hiện: {total_files} file nhị phân SIGMET. Sử dụng {num_workers} tiến trình CPU...")
+    print(f"[INFO] [{month_key}] Found {total_files} SIGMET files (workers={num_workers})")
 
     t0 = time.time()
     file_strs = [str(f) for f in raw_files]
@@ -381,37 +352,30 @@ def index_and_label_single_month(
     ldf.to_csv(labels_csv, index=False)
 
     dt = time.time() - t0
-    print(f"-> HOÀN TẤT BƯỚC 1 & 3 [{month_key}]: Đã lưu {len(idf)} mục vào {index_csv.name} & {labels_csv.name} ({dt:.1f}s)")
+    print(f"[INFO] [{month_key}] Saved {len(idf)} records -> {index_csv.name}, {labels_csv.name} ({dt:.1f}s)")
     if "weather_class" in ldf.columns and len(ldf) > 0:
         counts = ldf["weather_class"].value_counts().to_dict()
-        print(f"   Phân bố thời tiết: {counts}")
+        print(f"[INFO] [{month_key}] Class counts: {counts}")
 
     return index_csv, labels_csv
 
 
-# ==============================================================================
-# BƯỚC 2: GOM NHÓM CHUỖI THỜI GIAN 4 ẢNH (TEMPORAL GROUPING 3'-7'-3')
-# ==============================================================================
-
 def temporal_grouping_single_month(month_key: str, force: bool = False) -> Path:
-    """
-    Gom nhóm các lần quét thành chuỗi 4 ảnh liên tiếp theo chuẩn quét đài radar:
-    Long Range (t0) -> Short Range (t0 + 3') -> Long Range (t0 + 10') -> Short Range (t0 + 13')
-    """
+    """Group consecutive scans into 4-frame (3'-7'-3' min) sequences."""
     index_csv = METADATA_DIR / f"radar_index_{month_key}.csv"
     output_csv = METADATA_DIR / f"temporal_groups_{month_key}.csv"
 
     if output_csv.exists() and not force:
-        print(f"[{month_key}] Bảng nhóm chuỗi đã tồn tại ({output_csv.name}), bỏ qua.")
+        print(f"[INFO] [{month_key}] Existing groups found ({output_csv.name}), skipping.")
         return output_csv
 
     if not index_csv.exists():
-        raise FileNotFoundError(f"Chưa có bảng chỉ mục: {index_csv}")
+        raise FileNotFoundError(f"Missing index CSV: {index_csv}")
 
     df = pd.read_csv(index_csv, parse_dates=["timestamp"])
     df = df.sort_values("timestamp").reset_index(drop=True)
 
-    print(f"\n[{month_key}] BẮT ĐẦU GOM NHÓM CHUỖI THỜI GIAN (3'-7'-3') CHO THÁNG {month_key}...")
+    print(f"[INFO] [{month_key}] Grouping 4-frame sequences...")
     groups = []
     i = 0
     group_id = 0
@@ -453,30 +417,23 @@ def temporal_grouping_single_month(month_key: str, force: bool = False) -> Path:
 
     gdf = pd.DataFrame(groups)
     gdf.to_csv(output_csv, index=False)
-    print(f"-> HOÀN TẤT BƯỚC 2 [{month_key}]: Tạo được {len(gdf)} nhóm chuỗi 4 ảnh trong {output_csv.name}")
+    print(f"[INFO] [{month_key}] Created {len(gdf)} 4-frame groups -> {output_csv.name}")
     return output_csv
 
 
-# ==============================================================================
-# BƯỚC 4: ÁNH XẠ MỐC DỰ BÁO TƯƠNG LAI & TẠO DATASET TỪNG THÁNG
-# ==============================================================================
-
 def build_month_dataset_pipeline(month_key: str, force: bool = False) -> Path:
-    """
-    Ánh xạ mốc dự báo tương lai (+0h, +1h, +2h, +3h) cho từng nhóm chuỗi 4 ảnh.
-    Cửa sổ dung sai khắt khe: sai số thời gian <= 3 phút.
-    """
+    """Map future target labels (+0h, +1h, +2h, +3h) within +/-3 min tolerance."""
     dataset_csv = METADATA_DIR / f"dataset_{month_key}.csv"
 
     if dataset_csv.exists() and not force:
-        print(f"[{month_key}] Dataset tháng đã tồn tại ({dataset_csv.name}), bỏ qua.")
+        print(f"[INFO] [{month_key}] Existing dataset found ({dataset_csv.name}), skipping.")
         return dataset_csv
 
     groups_csv = METADATA_DIR / f"temporal_groups_{month_key}.csv"
     labels_csv = METADATA_DIR / f"scan_labels_{month_key}.csv"
 
     if not groups_csv.exists() or not labels_csv.exists():
-        raise FileNotFoundError(f"Thiếu file groups hoặc labels cho tháng {month_key}")
+        raise FileNotFoundError(f"Missing groups or labels for {month_key}")
 
     groups_df = pd.read_csv(groups_csv, parse_dates=["input_time"])
     labels_df = pd.read_csv(labels_csv, parse_dates=["timestamp"])
@@ -486,7 +443,7 @@ def build_month_dataset_pipeline(month_key: str, force: bool = False) -> Path:
     dbz_dict = dict(zip(labels_df["filename"], labels_df["weighted_dbz"]))
     timestamps_series = labels_df["timestamp"]
 
-    print(f"\n[{month_key}] ÁNH XẠ MỐC DỰ BÁO TƯƠNG LAI (+0h, +1h, +2h, +3h)...")
+    print(f"[INFO] [{month_key}] Mapping forecast horizons (+0h, +1h, +2h, +3h)...")
 
     horizons = {
         "0h": timedelta(hours=0),
@@ -529,20 +486,12 @@ def build_month_dataset_pipeline(month_key: str, force: bool = False) -> Path:
 
     mdf = pd.DataFrame(records)
     mdf.to_csv(dataset_csv, index=False)
-    print(f"-> HOÀN TẤT BƯỚC 4 [{month_key}]: Đã tạo {len(mdf)} chuỗi hoàn chỉnh vào {dataset_csv.name}")
+    print(f"[INFO] [{month_key}] Built {len(mdf)} sequences -> {dataset_csv.name}")
     return dataset_csv
 
 
-# ==============================================================================
-# HỢP NHẤT TOÀN BỘ CÁC THÁNG THÀNH MASTER DATASET 24 THÁNG (2024 - 2025)
-# ==============================================================================
-
 def merge_all_months_dataset(month_keys: List[str]) -> Path:
-    """
-    Hợp nhất toàn bộ các tháng của năm 2024 và 2025 thành Master Dataset duy nhất:
-    outputs/metadata/dataset_2024_2025_all.csv
-    Đồng thời cập nhật dataset_2025_all_months.csv để tương thích tuyệt đối với mã nguồn cũ.
-    """
+    """Merge per-month CSVs into dataset_2024_2025_all.csv (and dataset_2025_all_months.csv if 2025 exists)."""
     master_all_csv = METADATA_DIR / "dataset_2024_2025_all.csv"
     legacy_2025_csv = METADATA_DIR / "dataset_2025_all_months.csv"
 
@@ -553,18 +502,17 @@ def merge_all_months_dataset(month_keys: List[str]) -> Path:
         csv_path = METADATA_DIR / f"dataset_{key}.csv"
         if csv_path.exists():
             df = pd.read_csv(csv_path)
-            # Lọc các mẫu hợp lệ có đầy đủ nhãn mốc chính (+2h)
             df = df.dropna(subset=["label_2h"]).copy()
             df["month"] = key
             dfs_all.append(df)
             if key.startswith("2025"):
                 dfs_2025.append(df)
-            print(f"-> Nạp tháng {key}: {len(df)} mẫu hợp lệ.")
+            print(f"  {key}: {len(df)} sequences")
         else:
-            print(f"   [CẢNH BÁO] Chưa tìm thấy {csv_path.name}, bỏ qua tháng {key}.")
+            print(f"[WARN] Missing {csv_path.name}, skipping {key}.")
 
     if not dfs_all:
-        raise ValueError("Chưa có dataset tháng nào sẵn sàng để hợp nhất!")
+        raise ValueError("No monthly datasets available to merge.")
 
     all_df = pd.concat(dfs_all, ignore_index=True)
     all_df["global_id"] = range(1, len(all_df) + 1)
@@ -586,18 +534,12 @@ def merge_all_months_dataset(month_keys: List[str]) -> Path:
         df_2025 = df_2025[[c for c in core_cols if c in df_2025.columns]]
         df_2025.to_csv(legacy_2025_csv, index=False)
 
-    print("\n" + "=" * 80)
-    print(f"HỢP NHẤT THÀNH CÔNG MASTER DATASET TOÀN DIỆN: {master_all_csv.name}")
-    print(f"-> TỔNG SỐ CHUỖI MẪU 24 THÁNG (2024-2025): {len(all_df)} chuỗi.")
-    print("-> Phân bố nhãn tại mốc chính (+2h):")
+    n_months = all_df["month"].nunique()
+    print(f"\n[INFO] Merged {n_months} months -> {master_all_csv.name} ({len(all_df):,} sequences)")
+    print("Label distribution (+2h):")
     print(all_df["label_2h"].value_counts().to_string())
-    print("=" * 80)
     return master_all_csv
 
-
-# ==============================================================================
-# BƯỚC 5: KẾT XUẤT ẢNH RADAR PPI 224x224 RGB ĐA TIẾN TRÌNH
-# ==============================================================================
 
 def export_ppi_for_dataset(
     dataset_csv: Path,
@@ -605,12 +547,9 @@ def export_ppi_for_dataset(
     num_workers: int = 8,
     filter_months: Optional[List[str]] = None
 ):
-    """
-    Kết xuất song song ảnh radar PPI 224x224 RGB Sweep 0 cho tất cả ảnh cần thiết
-    trong dataset. Tự động bỏ qua các ảnh đã có sẵn trong thư mục outputs/ppi.
-    """
+    """Export missing 224x224 RGB Sweep-0 PPI PNGs in parallel."""
     df = pd.read_csv(dataset_csv)
-    print(f"\nKIỂM TRA VÀ KẾT XUẤT ẢNH PPI 224x224 TỪ {dataset_csv.name}...")
+    print(f"\n[INFO] Checking PPI images from {dataset_csv.name}...")
 
     needed_files: Set[str] = set()
     for _, row in df.iterrows():
@@ -622,7 +561,6 @@ def export_ppi_for_dataset(
     if filter_months:
         filter_prefixes = []
         for m in filter_months:
-            # m có dạng '2024-01' -> tiền tố tên file 'NHB2401'
             if "-" in m:
                 yr, mo = m.split("-")
                 filter_prefixes.append(f"NHB{yr[2:]}{mo}")
@@ -630,13 +568,12 @@ def export_ppi_for_dataset(
                 filter_prefixes.append(f"NHB25{m[1:]}")
         prefix_tuple = tuple(filter_prefixes)
         needed_files = {f for f in needed_files if f.startswith(prefix_tuple)}
-        print(f"-> Đang lọc ảnh cho các tháng: {', '.join(filter_months)}")
+        print(f"[INFO] Filtering months: {', '.join(filter_months)}")
 
     needed_files_list = sorted(list(needed_files))
     total = len(needed_files_list)
-    print(f"-> Tổng số ảnh PPI yêu cầu trong tập dữ liệu: {total} ảnh.")
+    print(f"[INFO] Required PPI images: {total}")
 
-    # Lọc các ảnh chưa được kết xuất
     tasks = []
     skipped = 0
     missing_raw = 0
@@ -652,13 +589,16 @@ def export_ppi_for_dataset(
             else:
                 missing_raw += 1
 
-    print(f"-> Đã có sẵn: {skipped} ảnh. Thiếu file RAW: {missing_raw} ảnh. Cần kết xuất mới: {len(tasks)} ảnh.")
+    print(f"[INFO] Existing={skipped}, missing_raw={missing_raw}, to_export={len(tasks)}")
 
     if not tasks:
-        print("-> Toàn bộ ảnh PPI đã sẵn sàng! Không cần kết xuất thêm.")
+        if missing_raw == 0:
+            print("[INFO] All required PPI images already exist.")
+        else:
+            print(f"[WARN] No new PPIs exported ({skipped} existing, {missing_raw} missing RAW files).")
         return
 
-    print(f"-> Bắt đầu kết xuất song song {len(tasks)} ảnh với {num_workers} tiến trình CPU...")
+    print(f"[INFO] Exporting {len(tasks)} PPI images (workers={num_workers})...")
     t0 = time.time()
     success = 0
     done = 0
@@ -674,68 +614,59 @@ def export_ppi_for_dataset(
                 elapsed = time.time() - t0
                 rate = done / max(elapsed, 1e-5)
                 eta = (total_tasks - done) / max(rate, 1e-5)
-                print(f"   Tiến độ: {done:5d}/{total_tasks} ({done/total_tasks*100:5.1f}%) | "
-                      f"Tốc độ: {rate:5.1f} img/s | Còn lại: {eta:4.0f}s", end="\r")
+                print(f"  Progress: {done:5d}/{total_tasks} ({done/total_tasks*100:5.1f}%) | "
+                      f"{rate:5.1f} img/s | ETA {eta:4.0f}s", end="\r")
 
     print()
     total_time = time.time() - t0
-    print(f"-> HOÀN TẤT KẾT XUẤT ẢNH PPI: Thành công {success}/{total_tasks} ảnh mới trong {total_time:.1f}s!")
-    print(f"-> Lưu trữ tại: {PPI_BASE_DIR}")
+    failed = total_tasks - success
+    if failed == 0:
+        print(f"[INFO] Exported {success}/{total_tasks} PPI images in {total_time:.1f}s -> {PPI_BASE_DIR}")
+    else:
+        print(f"[WARN] Exported {success}/{total_tasks} PPI images ({failed} failed) in {total_time:.1f}s -> {PPI_BASE_DIR}")
 
-
-# ==============================================================================
-# HÀM CHÍNH ĐIỀU PHỐI (MAIN PIPELINE RUNNER)
-# ==============================================================================
 
 def main():
-    parser = argparse.ArgumentParser(description="Pipeline tiền xử lý đa năm trạm Radar Nhà Bè V3 (2024 - 2025)")
+    parser = argparse.ArgumentParser(description="Multi-year SIGMET RAW preprocessing pipeline")
     parser.add_argument(
         "--raw_dirs", nargs="+", default=["E:/2024", "E:/2025", str(PROJECT_ROOT)],
-        help="Danh sách thư mục gốc chứa dữ liệu RAW (mặc định: E:/2024 E:/2025 và thư mục dự án)"
+        help="Root directories containing monthly RAW folders"
     )
     parser.add_argument(
         "--months", nargs="+", default=["all"],
-        help="Danh sách các tháng cần xử lý (ví dụ: 2024-01 2024-02 ... hoặc 'all' để xử lý toàn bộ 24 tháng)"
+        help="Target months (e.g. 2024-01 2024-02 or 'all')"
     )
     parser.add_argument(
         "--years", nargs="+", default=None,
-        help="Chỉ định năm cần xử lý (ví dụ: --years 2024 hoặc --years 2024 2025)"
+        help="Filter by year (e.g. --years 2024 or --years 2024 2025)"
     )
     parser.add_argument(
         "--steps", nargs="+", default=["1", "2", "3", "4", "5"],
-        help="Các bước cần thực thi: 1(Index & Labels), 2(Group), 3(Verify Labels), 4(Build Dataset), 5(Export PPI), 6(Build Cache)"
+        help="Pipeline steps: 1(Index/Labels), 2(Group), 3(Verify), 4(Dataset), 5(Export PPI), 6(Cache)"
     )
     parser.add_argument(
         "--workers", type=int, default=8,
-        help="Số tiến trình CPU xử lý song song (khuyến nghị 8 trên Ryzen 5 7535HS)"
+        help="Number of CPU worker processes"
     )
     parser.add_argument(
         "--force", action="store_true",
-        help="Bắt buộc chạy lại từ đầu kể cả khi file metadata hoặc ảnh PPI đã tồn tại"
+        help="Overwrite existing metadata outputs"
     )
     args = parser.parse_args()
 
-    print("=" * 80)
-    print("KHỞI ĐỘNG PIPELINE TIỀN XỬ LÝ ĐA NĂM RADAR NHÀ BÈ V3 (2024 - 2025)")
-    print(f"-> Thư mục nguồn RAW : {', '.join(args.raw_dirs)}")
-    print(f"-> Số luồng CPU      : {args.workers} workers")
-    print(f"-> Các bước thực thi : {', '.join(args.steps)}")
-    print("=" * 80)
+    print(f"[INFO] Starting preprocessing | raw_dirs={', '.join(args.raw_dirs)} | workers={args.workers} | steps={','.join(args.steps)}")
 
-    # 1. Tự động khám phá các thư mục tháng
     search_paths = [Path(d) for d in args.raw_dirs]
     discovered = discover_raw_folders(search_paths)
-    print(f"-> Đã phát hiện {len(discovered)} thư mục tháng trên các ổ đĩa:")
+    print(f"[INFO] Discovered {len(discovered)} monthly folders:")
     for m_key, folder in discovered.items():
-        print(f"   + [{m_key}] -> {folder}")
+        print(f"  [{m_key}] -> {folder}")
 
-    # Lọc tháng theo tham số
     target_months = []
     if "all" in args.months:
         target_months = list(discovered.keys())
     else:
         for m in args.months:
-            # Chuẩn hóa nếu người dùng truyền T05 -> 2025-05
             if m.startswith("T") and len(m) == 3:
                 target_months.append(f"2025-{m[1:]}")
             else:
@@ -745,11 +676,8 @@ def main():
         target_months = [m for m in target_months if any(m.startswith(y) for y in args.years)]
 
     target_months = sorted(list(set(target_months)))
-    print(f"\n-> Danh sách các tháng được chọn xử lý ({len(target_months)} tháng):")
-    print(f"   {', '.join(target_months)}")
+    print(f"[INFO] Target months ({len(target_months)}): {', '.join(target_months)}")
 
-    # 2. Xây dựng từ điển tra cứu đường dẫn file RAW toàn diện
-    print("\nĐang lập chỉ mục vị trí vật lý của tất cả tệp SIGMET RAW...")
     t0_lookup = time.time()
     raw_lookup: Dict[str, Path] = {}
     for m_key in target_months:
@@ -759,18 +687,16 @@ def main():
                 raw_lookup[f.name] = f
             for f in folder.glob("*.RAW*"):
                 raw_lookup[f.name] = f
-    print(f"-> Đã nạp {len(raw_lookup)} tệp RAW vào bảng tra cứu ({time.time() - t0_lookup:.2f}s).")
+    print(f"[INFO] Indexed {len(raw_lookup)} RAW file paths ({time.time() - t0_lookup:.2f}s)")
 
-    # 3. Chạy từng tháng qua các bước 1 -> 4
     for m in target_months:
         folder = discovered.get(m)
         if not folder:
-            print(f"\n[CẢNH BÁO] Không tìm thấy thư mục dữ liệu thô cho tháng {m}, bỏ qua.")
+            print(f"[WARN] No RAW folder found for {m}, skipping.")
             continue
 
-        print(f"\n>>> TIẾN TRÌNH XỬ LÝ THÁNG: {m} <<<")
+        print(f"\n[INFO] Processing month: {m}")
 
-        # Bước 1: Lập chỉ mục & tính X_label
         if "1" in args.steps:
             index_and_label_single_month(
                 month_key=m,
@@ -779,20 +705,16 @@ def main():
                 force=args.force
             )
 
-        # Bước 2: Gom nhóm chuỗi 4 ảnh liên tiếp
         if "2" in args.steps:
             temporal_grouping_single_month(month_key=m, force=args.force)
 
-        # Bước 4: Ánh xạ 4 mốc dự báo tương lai & tạo dataset tháng
         if "4" in args.steps:
             build_month_dataset_pipeline(month_key=m, force=args.force)
 
-    # 4. Hợp nhất Master Dataset
     master_dataset_path = METADATA_DIR / "dataset_2024_2025_all.csv"
     if "4" in args.steps:
         master_dataset_path = merge_all_months_dataset(target_months)
 
-    # 5. Bước 5: Kết xuất ảnh radar PPI 224x224 RGB
     if "5" in args.steps:
         if master_dataset_path.exists():
             export_ppi_for_dataset(
@@ -802,13 +724,10 @@ def main():
                 filter_months=target_months
             )
         else:
-            print(f"[CẢNH BÁO] Chưa tìm thấy {master_dataset_path.name}, bỏ qua Bước 5.")
+            print(f"[WARN] Missing {master_dataset_path.name}, skipping Step 5.")
 
-    # 6. Bước 6 (Tùy chọn): Đóng gói Memmap Cache uint8
     if "6" in args.steps:
-        print("\n" + "=" * 80)
-        print("BƯỚC 6: ĐÓNG GÓI MEMMAP CACHE UINT8 CHO TOÀN BỘ ẢNH PPI...")
-        print("=" * 80)
+        print("\n[INFO] Step 6: Building uint8 memmap cache...")
         from build_ppi_cache import build_cache
         build_cache(
             src_dir=PPI_BASE_DIR,

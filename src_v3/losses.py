@@ -1,17 +1,4 @@
-"""
-================================================================================
-MODULE HÀM MẤT MÁT CHUYÊN DỤNG (LOSS FUNCTIONS CHO CLASS IMBALANCE)
-================================================================================
-Mục đích:
-- Khắc phục hiện tượng mất cân bằng lớp (Class Imbalance) trong dữ liệu radar thời tiết trạm Nhà Bè.
-  * Lớp đa số: Mưa nhỏ (829 mẫu ~ 37%), Mưa vừa (637 mẫu ~ 29%), Trời quang (447 mẫu ~ 20%).
-  * Lớp thiểu số nhưng nguy hiểm: Mưa to (302 mẫu ~ 14%), Mưa rất to / Dông (5 mẫu ~ 0.2%).
-- Cung cấp 2 cơ chế tiên tiến:
-  1. compute_class_weights(): Tính trọng số nghịch đảo tần suất có làm mượt (Square-root Inverse Frequency).
-  2. FocalLoss: Hàm mất mát Focal Loss (Lin et al. - ICCV 2017) tập trung học các mẫu khó phân biệt,
-     triệt tiêu gradient từ các mẫu dễ đoán.
-================================================================================
-"""
+"""Loss functions and class weighting utilities for imbalanced weather-state classification."""
 from pathlib import Path
 import sys
 import numpy as np
@@ -34,20 +21,7 @@ def compute_class_weights(
     method: str = "sqrt_inv",
     max_weight: float = 4.0
 ) -> torch.Tensor:
-    """
-    Tính toán vector trọng số (Class Weights) cho 5 lớp thời tiết dựa trên tần suất mẫu.
-    
-    Tham số:
-        metadata_csv: Đường dẫn file CSV mục lục tập dữ liệu.
-        horizon: Mốc thời gian dự báo ('0h', '1h', '2h', '3h').
-        method: Phương pháp tính trọng số:
-                - 'sqrt_inv': Căn bậc hai nghịch đảo tần suất (Khuyến nghị, ổn định nhất).
-                - 'inv': Nghịch đảo tần suất đơn thuần (N / (K * N_c)).
-        max_weight: Ngưỡng trần cắt (clipping) để tránh bùng nổ gradient đối với lớp cực hiếm.
-        
-    Trả về:
-        torch.Tensor: Vector trọng số kích thước (num_classes,) kiểu Float32.
-    """
+    """Compute normalized class weights from label frequencies in metadata_csv."""
     df = pd.read_csv(metadata_csv)
     col_name = f"label_{horizon}"
     
@@ -93,18 +67,9 @@ def compute_class_weights(
 
 class FocalLoss(nn.Module):
     """
-    Cài đặt biến thể hàm mất mát Focal Loss đa lớp kết hợp trọng số lớp và label smoothing
-    (dạng surrogate thực nghiệm sử dụng xuyên suốt các mô hình đã huấn luyện V3).
-    Tham khảo: "Focal Loss for Dense Object Detection" (Tsung-Yi Lin et al., ICCV 2017).
-
-    Công thức cài đặt thực tế:
-        L_CE^{w,ls} = - sum_c alpha_c * y_c^{ls} * log(p_c)
-        p_t_hat     = exp(-L_CE^{w,ls})
-        FL          = (1 - p_t_hat)^gamma * L_CE^{w,ls}
-
-    Lưu ý: Việc đưa `weight=alpha` và `label_smoothing` vào bên trong `F.cross_entropy`
-    trước khi tính `p_t_hat = exp(-ce_loss)` giữ nguyên đúng hành vi của các checkpoint
-    đã huấn luyện (đồng thời tạo hiệu ứng làm mềm xác suất cần hiệu chuẩn ở hậu xử lý).
+    Weighted Focal Loss surrogate using weighted/smoothed CE inside modulation:
+    ce_loss = CE(inputs, targets, weight=alpha, label_smoothing), p_t_hat = exp(-ce_loss),
+    loss = (1 - p_t_hat)^gamma * ce_loss.
     """
     def __init__(
         self,
@@ -151,33 +116,28 @@ class FocalLoss(nn.Module):
             return focal_loss
 
 
-# ==============================================================================
-# KHỐI TEST KIỂM TRA ĐỘC LẬP
-# ==============================================================================
 if __name__ == "__main__":
-    print("=" * 70)
-    print("KIỂM TRA TÍNH TOÁN TRỌNG SỐ LỚP VÀ HÀM MẤT MÁT (LOSS FUNCTIONS)")
-    print("=" * 70)
-    
+    print("[INFO] Running loss function sanity check")
     weights = compute_class_weights(horizon="2h", method="sqrt_inv", max_weight=4.0)
     labels = ["Clear", "Light rain", "Moderate rain", "Heavy rain", "Very heavy rain"]
-    
-    print("\n1. Trọng số lớp tính được (Square-root Inverse Frequency, Normalized):")
+
     for i, (lbl, w) in enumerate(zip(labels, weights.numpy())):
-        print(f"   - Lớp {i} ({lbl:15s}): Trọng số = {w:.4f}")
-        
-    # Giả lập mini-batch 4 mẫu
+        print(f"  class {i} ({lbl:15s}): weight={w:.4f}")
+
     dummy_logits = torch.randn(4, 5, requires_grad=True)
-    dummy_targets = torch.tensor([0, 1, 3, 3])  # Mẫu 3 là Heavy rain
-    
-    # Test Weighted CrossEntropy
+    dummy_targets = torch.tensor([0, 1, 3, 3])
+
     criterion_weighted = nn.CrossEntropyLoss(weight=weights, label_smoothing=0.1)
     loss_ce = criterion_weighted(dummy_logits, dummy_targets)
     loss_ce.backward()
-    print(f"\n2. Test Weighted CrossEntropy Loss thành công: {loss_ce.item():.4f}")
-    
-    # Test Focal Loss
+    if torch.isfinite(loss_ce) and dummy_logits.grad is not None:
+        print(f"[INFO] Weighted CE check passed: {loss_ce.item():.4f}")
+    else:
+        print(f"[ERR] Weighted CE check failed: {loss_ce.item():.4f}")
+
     criterion_focal = FocalLoss(alpha=weights, gamma=2.0, label_smoothing=0.1)
     loss_fl = criterion_focal(dummy_logits, dummy_targets)
-    print(f"3. Test Focal Loss thành công               : {loss_fl.item():.4f}")
-    print("=" * 70)
+    if torch.isfinite(loss_fl):
+        print(f"[INFO] FocalLoss check passed: {loss_fl.item():.4f}")
+    else:
+        print(f"[ERR] FocalLoss check failed: {loss_fl.item():.4f}")

@@ -1,18 +1,4 @@
-"""
-================================================================================
-SRC_V3: DATASET LOADER VỚI ĐỒNG BỘ 4 FRAME & HỖ TRỢ K-FOLD ĐA THÁNG
-================================================================================
-Mục đích:
-- Hỗ trợ nạp cả dữ liệu 1 tháng (dataset_2025-08.csv) và bộ dữ liệu lớn đa tháng
-  (dataset_2025_all_months.csv).
-- Tự động ánh xạ 5 nhãn chuỗi chữ ('Clear', 'Light rain',...) sang số nguyên (0..4).
-- Tích hợp bộ biến đổi đồng bộ chuỗi 4 ảnh (SynchronizedSequenceTransform):
-  * Khóa trạng thái ngẫu nhiên (RNG state) để cả 4 ảnh t0, t3, t10, t13 cùng nhận chung
-    một góc quay, lật hình học, bảo toàn 100% vector động học chuyển động mây đối lưu.
-  * Tích hợp lọc trung vị Median Blur 5x5, Auto Contrast, và chuẩn hóa kênh NRD-1.
-- Hỗ trợ Stratified 10-Fold Cross-Validation chuyên nghiệp.
-================================================================================
-"""
+"""Dataset loader and stratified K-fold DataLoader builders with synchronized 4-frame transforms."""
 import json
 from pathlib import Path
 import random
@@ -56,9 +42,7 @@ RADAR_STD = [0.222, 0.218, 0.283]
 
 
 class SynchronizedSequenceTransform:
-    """
-    Áp dụng các phép biến đổi hình học đồng bộ trên chuỗi 4 ảnh radar liên tiếp.
-    """
+    """Apply identical geometric transforms, 5x5 median filter, autocontrast, and normalization across 4 frames."""
     def __init__(self, is_train: bool = True):
         self.is_train = is_train
 
@@ -97,11 +81,7 @@ class SynchronizedSequenceTransform:
 
 
 class RadarSequenceDataset(Dataset):
-    """
-    Dataset phục vụ nạp chuỗi 4 ảnh radar (ghép thành 12 kênh đầu vào).
-    Tự động sử dụng memmap cache (outputs/ppi_cached) nếu tồn tại để tăng tốc đọc và
-    loại bỏ nút thắt cổ chai CPU khi áp dụng MedianFilter(5) + Autocontrast.
-    """
+    """PyTorch Dataset returning (12, 224, 224) tensors from uint8 memmap cache or PPI PNG files."""
     def __init__(
         self,
         df: pd.DataFrame,
@@ -337,7 +317,9 @@ def get_v3_kfold_loaders(
     train_dataset = RadarSequenceDataset(train_df, is_train=True, target_col="target_int")
     val_dataset = RadarSequenceDataset(val_df, is_train=False, target_col="target_int")
     if train_dataset.use_memmap:
-        print(f"-> [Tăng tốc Memmap Cache] Đã kích hoạt bộ đệm siêu tốc cho {len(train_dataset)} mẫu Train + {len(val_dataset)} mẫu Val (num_workers={num_workers}).")
+        print(f"[INFO] Memmap cache enabled (train={len(train_dataset)}, val={len(val_dataset)}, workers={num_workers})")
+    else:
+        print(f"[INFO] Reading PPI PNGs from disk (train={len(train_dataset)}, val={len(val_dataset)}, workers={num_workers})")
 
     loader_extra = {}
     if num_workers > 0:

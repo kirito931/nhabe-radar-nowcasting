@@ -1,21 +1,4 @@
-"""
-================================================================================
-SRC_V3: PHÂN TÍCH THỐNG KÊ NÂNG CAO & KIỂM ĐỊNH GIẢ THUYẾT (THEO AS3179)
-================================================================================
-Mục đích:
-Thực thi trọn bộ 3 phương pháp thống kê hậu xử lý & kiểm định trên kết quả
-10-Fold Cross-Validation đối chứng 1-1 (24 tháng, N = 51.531 mẫu, mốc +2h):
-  1. Kiểm định giả thuyết Paired Bootstrap (B = 10.000) + McNemar + Paired t/Wilcoxon
-     chứng minh ý nghĩa thống kê của NEXRAD Transfer so với ImageNet-22k.
-  2. Hiệu chuẩn xác suất bằng Temperature Scaling (Nested OOF L-BFGS-B), tính NLL,
-     Brier Score, ECE và vẽ biểu đồ Reliability Diagram (tổng thể & dông Heavy+).
-  3. Độ quan trọng đặc trưng chuỗi thời gian bằng hoán vị (Temporal Permutation
-     Feature Importance) trên 4 khung hình [t0, t3, t10, t13] và tổ hợp nhóm khung hình.
-
-Cách chạy:
-  python src_v3/statistical_analysis.py --pfi_folds 0,4,8 --pfi_repeats 3
-================================================================================
-"""
+"""Post-hoc statistical testing, probability calibration, and temporal PFI for OOF results."""
 import argparse
 import json
 import sys
@@ -45,9 +28,7 @@ CLASS_NAMES = ["Clear", "Light rain", "Moderate rain", "Heavy rain", "Very heavy
 CLASS_NAMES_VI = ["Không mưa", "Mưa nhẹ", "Mưa vừa", "Mưa to", "Mưa rất to"]
 
 
-# ==============================================================================
-# 0. NẠP DỮ LIỆU OOF ĐỒNG BỘ 1-1 GIỮA HAI MÔ HÌNH
-# ==============================================================================
+# Align 1-to-1 OOF predictions between models
 def load_oof_aligned(ckpt_dir: Path) -> Dict:
     fold_ids_list, idx_list, t_list, probs_list = [], [], [], []
     fold_metrics = []
@@ -111,9 +92,7 @@ def load_oof_aligned(ckpt_dir: Path) -> Dict:
     }
 
 
-# ==============================================================================
-# 1. MODULE 1: KIỂM ĐỊNH PAIRED BOOTSTRAP (EXACT MULTINOMIAL) + MCNEMAR + WILCOXON
-# ==============================================================================
+# Module 1: Paired Bootstrap (multinomial), McNemar, and paired fold tests
 def _metrics_from_cm_batch(cm: np.ndarray) -> Dict[str, np.ndarray]:
     """
     Tính vectorized toàn bộ các chỉ số phân loại & khí tượng từ lô ma trận nhầm lẫn
@@ -185,25 +164,21 @@ def run_paired_bootstrap(
     B_auc: int = 5000,
     seed: int = 42,
 ) -> Tuple[Dict, Dict[str, np.ndarray]]:
-    print("\n" + "=" * 80)
-    print(f"MODULE 1: KIỂM ĐỊNH GIẢ THUYẾT PAIRED BOOTSTRAP (B = {B:,}, N = {len(y_true):,})")
-    print("=" * 80)
+    print(f"\n[INFO] Paired bootstrap (B={B:,}, N={len(y_true):,})")
 
     N = len(y_true)
     rng = np.random.default_rng(seed)
 
-    # 1. Exact Joint-Cell Multinomial Paired Bootstrap (125 tổ hợp (y, y_nex, y_in))
+    # Joint-cell multinomial paired bootstrap over 5x5x5 outcome combinations
     cell_id = y_true * 25 + preds_nex * 5 + preds_in
     cell_counts = np.bincount(cell_id, minlength=125)
     cell_probs = cell_counts / float(N)
 
-    # Quan sát thực tế
     cm_obs_nex = cell_counts.reshape(5, 5, 5).sum(axis=2)[None, :, :]
     cm_obs_in = cell_counts.reshape(5, 5, 5).sum(axis=1)[None, :, :]
     obs_nex = _metrics_from_cm_batch(cm_obs_nex)
     obs_in = _metrics_from_cm_batch(cm_obs_in)
 
-    # B lần lấy mẫu lại đồng thời trên cùng tập chỉ số mẫu (Paired Bootstrap chính xác tuyệt đối)
     draws = rng.multinomial(N, cell_probs, size=B)  # (B, 125)
     draws_3d = draws.reshape(B, 5, 5, 5)
     cm_boot_nex = draws_3d.sum(axis=3)  # (B, 5, 5)
@@ -246,7 +221,7 @@ def run_paired_bootstrap(
             "p_two_sided": p_two,
         }
 
-    # 2. Paired Bootstrap cho ROC-AUC lớp Very heavy rain (N=27 mẫu dương)
+    # Stratified paired bootstrap for ROC-AUC on Very heavy rain class
     pos_idx = np.where(y_true == 4)[0]
     neg_idx = np.where(y_true != 4)[0]
     n_pos, n_neg = len(pos_idx), len(neg_idx)
@@ -256,7 +231,7 @@ def run_paired_bootstrap(
     auc_obs_nex = float(roc_auc_score((y_true == 4).astype(int), probs_nex[:, 4]))
     auc_obs_in = float(roc_auc_score((y_true == 4).astype(int), probs_in[:, 4]))
 
-    # Stratified Paired Bootstrap cho AUC (vì chỉ có 27 mẫu dương nên giữ phân tầng để tránh mẫu rỗng)
+    # Stratified resampling preserves positive/negative counts
     auc_diffs = np.empty(B_auc, dtype=np.float64)
     # Vectorized chunked exact Mann-Whitney U
     for b in range(B_auc):
@@ -307,8 +282,7 @@ def run_paired_bootstrap(
     w_wf1, p_w_wf1 = stats.wilcoxon(wf1_diff_f, alternative="greater")
     _, p_w_wf1_2s = stats.wilcoxon(wf1_diff_f, alternative="two-sided")
 
-    # In bảng tóm tắt
-    print(f"{'Chỉ tiêu':<20} | {'IN22k':>8} | {'NEXRAD':>8} | {'Delta':>8} | {'95% Bootstrap CI':>21} | {'p (2-sided)':>11}")
+    print(f"{'Metric':<20} | {'IN22k':>8} | {'NEXRAD':>8} | {'Delta':>8} | {'95% Bootstrap CI':>21} | {'p (2-sided)':>11}")
     print("-" * 92)
     for k, v in bootstrap_summary.items():
         if k in ("Heavy+_HSS", "Mod+_HSS", "ROC_AUC_VeryHeavy"):
@@ -316,11 +290,35 @@ def run_paired_bootstrap(
         else:
             print(f"{k:<20} | {v['in22k']:>7.2f}% | {v['nexrad']:>7.2f}% | {v['diff']:>+7.2f}% | [{v['ci95_low']:>+7.2f}%, {v['ci95_high']:>+7.2f}%] | {v['p_two_sided']:>11.2e}")
 
-    print("\n[Kiểm định bổ sung]")
-    print(f"-> McNemar's Test: n10 (NEXRAD đúng, IN22k sai) = {n10:,} vs n01 (IN22k đúng, NEXRAD sai) = {n01:,}")
-    print(f"   chi2 = {chi2_mcnemar:.2f}, p-value = {p_mcnemar:.3e}")
-    print(f"-> 10-Fold Paired t-test (Acc) : t = {t_acc:.4f}, p (2-sided) = {p_t_acc:.3e} | Wilcoxon (1-sided) p = {p_w_acc:.4e}")
-    print(f"-> 10-Fold Paired t-test (WF1) : t = {t_wf1:.4f}, p (2-sided) = {p_t_wf1:.3e} | Wilcoxon (1-sided) p = {p_w_wf1:.4e}")
+    n_folds = len(acc_diff_f)
+    wins = int(np.sum(acc_diff_f > 0))
+    losses = int(np.sum(acc_diff_f < 0))
+    ties = n_folds - wins - losses
+
+    if p_mcnemar < 0.05:
+        if n10 > n01:
+            mc_summary = "NEXRAD > IN22k (p < 0.05)"
+        elif n01 > n10:
+            mc_summary = "IN22k > NEXRAD (p < 0.05)"
+        else:
+            mc_summary = "tied (p < 0.05)"
+    else:
+        mc_summary = "not significant (p >= 0.05)"
+
+    if p_t_acc < 0.05:
+        t_acc_summary = "NEXRAD > IN22k" if t_acc > 0 else "IN22k > NEXRAD"
+    else:
+        t_acc_summary = "not significant"
+
+    if p_t_wf1 < 0.05:
+        t_wf1_summary = "NEXRAD > IN22k" if t_wf1 > 0 else "IN22k > NEXRAD"
+    else:
+        t_wf1_summary = "not significant"
+
+    print(f"\n[INFO] McNemar: n10={n10:,}, n01={n01:,}, chi2={chi2_mcnemar:.2f}, p={p_mcnemar:.3e} ({mc_summary})")
+    print(f"[INFO] Fold comparison (Acc): NEXRAD wins={wins}/{n_folds}, losses={losses}/{n_folds}, ties={ties}/{n_folds}")
+    print(f"[INFO] Paired t-test (Acc): t={t_acc:.4f}, p={p_t_acc:.3e} ({t_acc_summary}) | Wilcoxon (1-sided) p={p_w_acc:.4e}")
+    print(f"[INFO] Paired t-test (WF1): t={t_wf1:.4f}, p={p_t_wf1:.3e} ({t_wf1_summary}) | Wilcoxon (1-sided) p={p_w_wf1:.4e}")
 
     res = {
         "B": B,
@@ -338,9 +336,7 @@ def run_paired_bootstrap(
     return res, boot_diffs
 
 
-# ==============================================================================
-# 2. MODULE 2: HIỆU CHUẨN XÁC SUẤT (TEMPERATURE SCALING & RELIABILITY DIAGRAM)
-# ==============================================================================
+# Module 2: Probability calibration (Nested OOF Temperature Scaling)
 def _softmax_scaled(log_probs: np.ndarray, T: float) -> np.ndarray:
     z = log_probs / T
     z = z - np.max(z, axis=1, keepdims=True)
@@ -410,12 +406,7 @@ def compute_calibration_metrics(probs: np.ndarray, y_true: np.ndarray, n_bins: i
 
 
 def fit_temperature_nested_oof(probs: np.ndarray, y_true: np.ndarray, fold_ids: np.ndarray) -> Tuple[np.ndarray, List[float], float]:
-    """
-    Hiệu chuẩn Temperature Scaling theo Nested 10-Fold OOF (chống data leakage):
-    - Với mỗi fold k, tìm T_k tối ưu cực tiểu hóa NLL bằng L-BFGS-B trên 9 fold còn lại.
-    - Áp dụng T_k để hiệu chuẩn xác suất cho fold k.
-    Lưu ý toán học: log(softmax(z)) = z - logsumexp(z), nên softmax(log(p)/T) == softmax(z/T) chính xác tuyệt đối.
-    """
+    """Fit temperature T_k per fold via L-BFGS-B on the remaining 9 folds."""
     log_p = np.log(np.clip(probs, 1e-12, 1.0))
     cal_probs = np.zeros_like(probs)
     temps = []
@@ -447,9 +438,7 @@ def fit_temperature_nested_oof(probs: np.ndarray, y_true: np.ndarray, fold_ids: 
 
 
 def run_calibration_analysis(nex: Dict, in22k: Dict) -> Tuple[Dict, Dict]:
-    print("\n" + "=" * 80)
-    print("MODULE 2: HIỆU CHUẨN XÁC SUẤT (NESTED OOF TEMPERATURE SCALING - L-BFGS-B)")
-    print("=" * 80)
+    print("\n[INFO] Calibration (Nested OOF Temperature Scaling, L-BFGS-B)")
 
     results = {}
     plot_payload = {}
@@ -458,8 +447,8 @@ def run_calibration_analysis(nex: Dict, in22k: Dict) -> Tuple[Dict, Dict]:
         cal_probs, temps, T_global = fit_temperature_nested_oof(data["probs"], data["targets"], data["fold_ids"])
         cal_m = compute_calibration_metrics(cal_probs, data["targets"])
 
-        # Kiểm chứng bất biến dự đoán nhãn (Temperature scaling bảo toàn tuyệt đối argmax)
-        assert np.array_equal(np.argmax(cal_probs, axis=1), data["preds"]), "Argmax bị thay đổi!"
+        # Temperature scaling preserves argmax
+        assert np.array_equal(np.argmax(cal_probs, axis=1), data["preds"]), "Argmax mismatch after scaling"
 
         results[name] = {
             "T_mean": float(np.mean(temps)),
@@ -471,19 +460,33 @@ def run_calibration_analysis(nex: Dict, in22k: Dict) -> Tuple[Dict, Dict]:
         }
         plot_payload[name] = {"before": raw_m, "after": cal_m, "T_mean": float(np.mean(temps))}
 
-        print(f"\n[{name}] T* = {np.mean(temps):.4f} +/- {np.std(temps, ddof=1):.4f} (Global T = {T_global:.4f})")
+        ece_delta = cal_m["ece_top"] - raw_m["ece_top"]
+        if ece_delta < 0:
+            ece_dir = f"decreased {-ece_delta:.2f}%"
+        elif ece_delta > 0:
+            ece_dir = f"increased {ece_delta:.2f}%"
+        else:
+            ece_dir = "unchanged"
+
+        heavy_delta = cal_m["ece_heavy"] - raw_m["ece_heavy"]
+        if heavy_delta < 0:
+            heavy_dir = f"decreased {-heavy_delta:.2f}%"
+        elif heavy_delta > 0:
+            heavy_dir = f"increased {heavy_delta:.2f}%"
+        else:
+            heavy_dir = "unchanged"
+
+        print(f"\n[{name}] T*={np.mean(temps):.4f} +/- {np.std(temps, ddof=1):.4f} (global T={T_global:.4f})")
         print(f"  NLL          : {raw_m['nll']:.4f} -> {cal_m['nll']:.4f} ({cal_m['nll']-raw_m['nll']:+.4f})")
         print(f"  Brier (5-cls): {raw_m['brier_multi']:.4f} -> {cal_m['brier_multi']:.4f} ({cal_m['brier_multi']-raw_m['brier_multi']:+.4f})")
-        print(f"  Top-label ECE: {raw_m['ece_top']:.2f}% -> {cal_m['ece_top']:.2f}% (giảm {raw_m['ece_top']-cal_m['ece_top']:.2f}%)")
-        print(f"  Mean Conf/Acc: {raw_m['mean_conf']:.2f}% / {raw_m['accuracy']:.2f}%  -->  {cal_m['mean_conf']:.2f}% / {cal_m['accuracy']:.2f}%")
-        print(f"  Heavy+ Brier : {raw_m['brier_heavy']:.4f} -> {cal_m['brier_heavy']:.4f} | Heavy+ ECE: {raw_m['ece_heavy']:.2f}% -> {cal_m['ece_heavy']:.2f}%")
+        print(f"  Top-label ECE: {raw_m['ece_top']:.2f}% -> {cal_m['ece_top']:.2f}% ({ece_dir})")
+        print(f"  Mean Conf/Acc: {raw_m['mean_conf']:.2f}% / {raw_m['accuracy']:.2f}% -> {cal_m['mean_conf']:.2f}% / {cal_m['accuracy']:.2f}%")
+        print(f"  Heavy+ Brier : {raw_m['brier_heavy']:.4f} -> {cal_m['brier_heavy']:.4f} | Heavy+ ECE: {raw_m['ece_heavy']:.2f}% -> {cal_m['ece_heavy']:.2f}% ({heavy_dir})")
 
     return results, plot_payload
 
 
-# ==============================================================================
-# 3. MODULE 3: ĐỘ QUAN TRỌNG ĐẶC TRƯNG CHUỖI THỜI GIAN BẰNG HOÁN VỊ (PFI)
-# ==============================================================================
+# Module 3: Temporal Permutation Feature Importance (PFI)
 def run_temporal_pfi(
     folds: List[int],
     n_repeats: int = 3,
@@ -494,12 +497,10 @@ def run_temporal_pfi(
     from model_v3 import build_convnext_v3
     from radar_dataset_v3 import get_v3_kfold_loaders, RADAR_MEAN, RADAR_STD
 
-    print("\n" + "=" * 80)
-    print(f"MODULE 3: TEMPORAL PERMUTATION FEATURE IMPORTANCE (Folds={folds}, Repeats={n_repeats})")
-    print("=" * 80)
+    print(f"\n[INFO] Temporal PFI (folds={folds}, repeats={n_repeats})")
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"-> Thiết bị suy luận: {device}")
+    print(f"[INFO] Device: {device}")
 
     # Các kịch bản hoán vị:
     # - 4 khung hình đơn lẻ: t0 (0', LR), t3 (+3', SR), t10 (+10', LR), t13 (+13', SR)
@@ -568,23 +569,21 @@ def run_temporal_pfi(
 
     for fold in folds:
         t_fold = time.time()
-        print(f"\n--- Đang nạp RAM tập Validation Fold {fold} (Memmap -> uint8 array) ---")
+        print(f"\n[INFO] Loading validation fold {fold} into RAM")
         _, val_loader, _, _ = get_v3_kfold_loaders(fold_idx=fold, k=10, horizon="2h", batch_size=batch_size, num_workers=0)
         val_ds = val_loader.dataset
-        assert val_ds.use_memmap, "Memmap cache chưa khả dụng!"
+        assert val_ds.use_memmap, "Memmap cache unavailable"
         mmap = np.memmap(val_ds.cache_dat_path, dtype=np.uint8, mode="r", shape=val_ds.cache_shape)
-        # Đọc 1 lần duy nhất toàn bộ 5.153 mẫu của fold vào RAM (~3.1 GB uint8) để tối đa hóa tốc độ GPU
         x_u8 = np.array(mmap[val_ds.cached_indices], copy=True)  # (N_val, 4, 3, 224, 224)
         y_val = val_ds.targets.copy()
         del mmap
-        print(f"-> Nạp xong x_u8 shape={x_u8.shape} ({x_u8.nbytes / 1e9:.2f} GB) trong {time.time() - t_fold:.1f}s")
+        print(f"[INFO] Loaded x_u8 shape={x_u8.shape} ({x_u8.nbytes / 1e9:.2f} GB) in {time.time() - t_fold:.1f}s")
 
-        # Sinh sẵn bộ hoán vị dùng chung cho cả 2 mô hình trên cùng fold (đảm bảo đối chứng công bằng!)
+        # Shared permutation indices across both models for paired comparison
         perm_sets = []
         for r in range(n_repeats):
             perm_r = {}
             for sc_name, ch_list in scenarios:
-                # Hoán vị đồng bộ một tổ hợp chỉ số (joint permutation cho nhóm khung hình để phá vỡ hoàn toàn thông tin nhóm đó)
                 perm_idx = rng.permutation(len(y_val))
                 perm_r[sc_name] = {j: perm_idx for j in ch_list}
             perm_sets.append(perm_r)
@@ -599,7 +598,7 @@ def run_temporal_pfi(
             base_preds = eval_uint8_tensor(model, x_u8, perm_map=None)
             b_acc, b_wf1, b_mf1_4, b_csi = calc_core(y_val, base_preds)
             baselines_log[mname].append({"fold": fold, "acc": b_acc, "wf1": b_wf1, "mf1_4": b_mf1_4, "csi_heavy": b_csi})
-            print(f"  [{mname} Fold {fold}] Baseline: Acc={b_acc:.2f}%, WF1={b_wf1:.2f}%, MF1(4)={b_mf1_4:.2f}%, Heavy+CSI={b_csi:.2f}%")
+            print(f"  [{mname} F{fold}] baseline: acc={b_acc:.2f}%, wf1={b_wf1:.2f}%, mf1_4={b_mf1_4:.2f}%, heavy_csi={b_csi:.2f}%")
 
             for r in range(n_repeats):
                 for sc_name, _ in scenarios:
@@ -610,19 +609,18 @@ def run_temporal_pfi(
                     all_results[mname][sc_name]["d_mf1_4"].append(b_mf1_4 - p_mf1_4)
                     all_results[mname][sc_name]["d_csi_heavy"].append(b_csi - p_csi)
 
-            print(f"  -> Hoàn tất {mname} Fold {fold} ({1 + n_repeats * len(scenarios)} lượt suy luận) trong {time.time() - t_m:.1f}s")
+            print(f"  [{mname} F{fold}] done {1 + n_repeats * len(scenarios)} passes in {time.time() - t_m:.1f}s")
             del model, ckpt
             torch.cuda.empty_cache()
 
         del x_u8
 
-    # Tổng hợp mean +/- std
     summary = {"folds": folds, "n_repeats": n_repeats, "baselines": baselines_log, "importance": {}}
-    print("\n=== TỔNG HỢP PERMUTATION FEATURE IMPORTANCE (Mức sụt giảm hiệu năng khi xáo trộn) ===")
+    print("\n[INFO] Permutation feature importance summary (performance drop):")
     for mname, _ in model_specs:
         summary["importance"][mname] = {}
         print(f"\n[{mname}]")
-        print(f"{'Kịch bản hoán vị':<42} | {'dAcc (%)':>14} | {'dWF1 (%)':>14} | {'dMF1_4 (%)':>14} | {'dCSI_H+ (%)':>14}")
+        print(f"{'Scenario':<42} | {'dAcc (%)':>14} | {'dWF1 (%)':>14} | {'dMF1_4 (%)':>14} | {'dCSI_H+ (%)':>14}")
         print("-" * 108)
         for sc_name, _ in scenarios:
             d = all_results[mname][sc_name]
@@ -643,9 +641,7 @@ def run_temporal_pfi(
     return summary
 
 
-# ==============================================================================
-# 4. VẼ 4 BIỂU ĐỒ KHOA HỌC ĐỘ PHÂN GIẢI CAO (300 DPI) CHO BÁO CÁO LATEX
-# ==============================================================================
+# Generate 300 DPI diagnostic figures
 def plot_all_figures(
     nex: Dict,
     in22k: Dict,
@@ -659,9 +655,10 @@ def plot_all_figures(
     img_dir = PROJECT_ROOT / "2. Image"
     img_dir.mkdir(parents=True, exist_ok=True)
 
-    # ------------------------------------------------------------------
-    # HÌNH A: CẬP NHẬT ablation_nexrad_speedup.png -> So sánh 1-1 thực tế 24 tháng + Memmap
-    # ------------------------------------------------------------------
+    n_total = len(nex["targets"])
+    n_folds = len(nex["fold_metrics"])
+
+    # Figure A: ablation_nexrad_speedup.png
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14.5, 5.4))
     metrics_lbl = ["Accuracy", "Weighted F1", "Macro F1\n(4 lớp)", "F1 Mưa to", "CSI Dông", "ETS Dông"]
     bs = boot_res["bootstrap"]
@@ -672,8 +669,8 @@ def plot_all_figures(
 
     xm = np.arange(len(metrics_lbl))
     w = 0.36
-    b_in = ax1.bar(xm - w / 2, in_vals, w, label="ImageNet-22k (24 tháng, N=51.531)", color="#3b82f6", alpha=0.9)
-    b_nx = ax1.bar(xm + w / 2, nx_vals, w, label="NEXRAD Transfer (24 tháng, N=51.531)", color="#f97316", alpha=0.92)
+    b_in = ax1.bar(xm - w / 2, in_vals, w, label=f"ImageNet-22k (N={n_total:,})", color="#3b82f6", alpha=0.9)
+    b_nx = ax1.bar(xm + w / 2, nx_vals, w, label=f"NEXRAD Transfer (N={n_total:,})", color="#f97316", alpha=0.92)
     for bar in b_in:
         v = bar.get_height()
         ax1.text(bar.get_x() + bar.get_width() / 2, v + 0.5, f"{v:.2f}%", ha="center", va="bottom", fontsize=8.0, fontweight="bold", color="#1d4ed8")
@@ -685,26 +682,51 @@ def plot_all_figures(
     ax1.set_xticklabels(metrics_lbl, fontsize=9.2, fontweight="bold")
     ax1.set_ylim(50, 86.5)
     ax1.set_ylabel("Hiệu năng Out-of-Fold mốc +2h (%)", fontsize=10, fontweight="bold")
-    ax1.set_title("(a) Đối chứng 1-1 ImageNet-22k vs NEXRAD (24 tháng, 10/10 Folds)", fontsize=10.8, fontweight="bold", pad=10)
+    ax1.set_title(f"(a) Đối chứng 1-1 ImageNet-22k vs NEXRAD ({n_folds} Folds)", fontsize=10.8, fontweight="bold", pad=10)
     ax1.grid(axis="y", linestyle="--", alpha=0.5)
     ax1.legend(loc="upper right", fontsize=8.6, frameon=True)
 
-    # Panel (b): Fold-by-Fold Accuracy comparison (chứng minh NEXRAD thắng 10/10 Folds)
-    folds_x = np.arange(10)
+    # Panel (b): Fold-by-fold accuracy comparison
+    folds_x = np.arange(n_folds)
     in_f_acc = [r["acc"] for r in in22k["fold_metrics"]]
     nx_f_acc = [r["acc"] for r in nex["fold_metrics"]]
+    nx_arr = np.array(nx_f_acc, dtype=np.float64)
+    in_arr = np.array(in_f_acc, dtype=np.float64)
+    wins = int(np.sum(nx_arr > in_arr))
+    losses = int(np.sum(nx_arr < in_arr))
+
     ax2.plot(folds_x, in_f_acc, marker="o", linewidth=2.2, markersize=6.5, color="#3b82f6", label=f"ImageNet-22k (Mean: {np.mean(in_f_acc):.2f}% ± {np.std(in_f_acc, ddof=1):.2f}%)")
     ax2.plot(folds_x, nx_f_acc, marker="s", linewidth=2.2, markersize=6.5, color="#f97316", label=f"NEXRAD Transfer (Mean: {np.mean(nx_f_acc):.2f}% ± {np.std(nx_f_acc, ddof=1):.2f}%)")
-    ax2.fill_between(folds_x, in_f_acc, nx_f_acc, color="#fed7aa", alpha=0.45, label="Lợi thế NEXRAD (thắng 10/10 Folds)")
-    for i in range(10):
+    if wins > 0:
+        ax2.fill_between(
+            folds_x, in_arr, nx_arr,
+            where=(nx_arr >= in_arr), interpolate=True,
+            color="#fed7aa", alpha=0.45,
+            label=f"NEXRAD > IN22k ({wins}/{n_folds} folds)",
+        )
+    if losses > 0:
+        ax2.fill_between(
+            folds_x, in_arr, nx_arr,
+            where=(nx_arr < in_arr), interpolate=True,
+            color="#bfdbfe", alpha=0.45,
+            label=f"IN22k > NEXRAD ({losses}/{n_folds} folds)",
+        )
+    for i in range(n_folds):
+        diff = nx_f_acc[i] - in_f_acc[i]
         y_off = 0.22 if i != 1 else 0.28
-        ax2.text(i, nx_f_acc[i] + y_off, f"+{nx_f_acc[i] - in_f_acc[i]:.2f}%", ha="center", va="bottom", fontsize=7.8, fontweight="bold", color="#c2410c")
+        y_anchor = max(nx_f_acc[i], in_f_acc[i]) + y_off
+        txt_col = "#c2410c" if diff >= 0 else "#1d4ed8"
+        ax2.text(i, y_anchor, f"{diff:+.2f}%", ha="center", va="bottom", fontsize=7.8, fontweight="bold", color=txt_col)
     ax2.set_xticks(folds_x)
-    ax2.set_xticklabels([f"F{i}" for i in range(10)], fontsize=9.5, fontweight="bold")
+    ax2.set_xticklabels([f"F{i}" for i in range(n_folds)], fontsize=9.5, fontweight="bold")
     ax2.set_ylim(73.5, 79.4)
     ax2.set_ylabel("Validation Accuracy từng Fold (%)", fontsize=10, fontweight="bold")
     ax2.set_xlabel("Chỉ số Fold kiểm định chéo phân tầng", fontsize=10, fontweight="bold")
-    ax2.set_title("(b) Nhất quán 10/10 Folds (Paired t: p=1.1e-4, Wilcoxon: p<0.001)", fontsize=10.3, fontweight="bold", pad=10)
+    ft = boot_res["fold_tests"]
+    pt_str = f"p={ft['acc_p_t']:.1e}" if ft["acc_p_t"] < 1e-3 else f"p={ft['acc_p_t']:.4f}"
+    pw_val = ft["acc_p_wilcoxon_1sided"]
+    pw_str = "p<0.001" if pw_val < 1e-3 else f"p={pw_val:.4f}"
+    ax2.set_title(f"(b) So sánh từng Fold ({wins}/{n_folds} folds; Paired t: {pt_str}, Wilcoxon: {pw_str})", fontsize=10.3, fontweight="bold", pad=10)
     ax2.grid(True, linestyle="--", alpha=0.5)
     ax2.legend(loc="lower right", fontsize=8.5, frameon=True)
 
@@ -712,14 +734,11 @@ def plot_all_figures(
     p_ab = img_dir / "ablation_nexrad_speedup.png"
     plt.savefig(p_ab, dpi=300, bbox_inches="tight")
     plt.close(fig)
-    print(f"Saved: {p_ab}")
+    print(f"[INFO] Saved figure: {p_ab}")
 
-    # ------------------------------------------------------------------
-    # HÌNH B: paired_bootstrap_24m.png — Kiểm định Paired Bootstrap (B=10.000)
-    # ------------------------------------------------------------------
+    # Figure B: paired_bootstrap_24m.png
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14.5, 5.4))
 
-    # Panel (a): Phân phối Bootstrap của 4 chỉ tiêu chính
     dist_specs = [
         ("Accuracy", "Δ Accuracy (%)", "#2563eb"),
         ("Weighted_F1", "Δ Weighted F1 (%)", "#059669"),
@@ -736,11 +755,10 @@ def plot_all_figures(
     ax1.set_ylim(0, 2.95)
     ax1.set_xlabel("Độ chênh lệch hiệu năng Δ = NEXRAD − ImageNet-22k (%)", fontsize=10, fontweight="bold")
     ax1.set_ylabel("Mật độ phân phối Bootstrap", fontsize=10, fontweight="bold")
-    ax1.set_title(f"(a) Phân phối Paired Bootstrap (B = {boot_res['B']:,}, N = 51.531)", fontsize=10.8, fontweight="bold", pad=10)
+    ax1.set_title(f"(a) Phân phối Paired Bootstrap (B = {boot_res['B']:,}, N = {n_total:,})", fontsize=10.8, fontweight="bold", pad=10)
     ax1.grid(True, linestyle="--", alpha=0.45)
     ax1.legend(loc="upper right", fontsize=8.0, frameon=True)
 
-    # Panel (b): Forest plot 95% CI cho toàn bộ chỉ tiêu chủ chốt
     forest_items = [
         ("Accuracy", "OOF Accuracy"),
         ("Weighted_F1", "OOF Weighted F1"),
@@ -766,19 +784,29 @@ def plot_all_figures(
         ha_align = "left" if v["diff"] >= 0 else "right"
         ax2.text(offset_x, yi, f"{v['diff']:+.2f}%", va="center", ha=ha_align, fontsize=8.3, fontweight="bold", color=col)
 
+    p_vals = [bs[k]["p_two_sided"] for k, _ in forest_items]
+    max_p = max(p_vals)
+    n_sig = sum(p < 0.05 for p in p_vals)
+    if max_p < 1e-3:
+        p_note = f"all p <= {max_p:.1e}"
+    elif n_sig == len(forest_items):
+        p_note = f"all p <= {max_p:.4f}"
+    else:
+        p_note = f"{n_sig}/{len(forest_items)} metrics p < 0.05"
+
     ax2.axvline(0.0, color="#111827", linestyle="--", linewidth=1.4)
     ax2.set_yticks(y_pos)
     ax2.set_yticklabels([x[1] for x in forest_items], fontsize=9.2, fontweight="bold")
     ax2.set_xlim(-4.2, 5.2)
     ax2.set_xlabel("Chênh lệch Δ = NEXRAD − ImageNet-22k (%) kèm 95% Bootstrap CI", fontsize=10, fontweight="bold")
-    ax2.set_title("(b) Khoảng tin cậy 95% Bootstrap (toàn bộ p < 0.0002)", fontsize=10.8, fontweight="bold", pad=10)
+    ax2.set_title(f"(b) Khoảng tin cậy 95% Bootstrap ({p_note})", fontsize=10.8, fontweight="bold", pad=10)
     ax2.grid(axis="x", linestyle="--", alpha=0.45)
 
     plt.tight_layout()
     p_boot = img_dir / "paired_bootstrap_24m.png"
     plt.savefig(p_boot, dpi=300, bbox_inches="tight")
     plt.close(fig)
-    print(f"Saved: {p_boot}")
+    print(f"[INFO] Saved figure: {p_boot}")
 
     # ------------------------------------------------------------------
     # HÌNH C: calibration_reliability_24m.png — Hiệu chuẩn Temperature Scaling
@@ -832,11 +860,9 @@ def plot_all_figures(
     p_cal = img_dir / "calibration_reliability_24m.png"
     plt.savefig(p_cal, dpi=300, bbox_inches="tight")
     plt.close(fig)
-    print(f"Saved: {p_cal}")
+    print(f"[INFO] Saved figure: {p_cal}")
 
-    # ------------------------------------------------------------------
-    # HÌNH D: permutation_importance_24m.png — Độ quan trọng 4 khung hình thời gian
-    # ------------------------------------------------------------------
+    # Figure D: permutation_importance_24m.png
     if pfi_res is not None:
         fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14.5, 5.4))
 
@@ -847,7 +873,7 @@ def plot_all_figures(
         nx_imp = pfi_res["importance"]["NEXRAD"]
         in_imp = pfi_res["importance"]["ImageNet-22k"]
 
-        # Panel (a): Mức sụt giảm Accuracy khi hoán vị từng khung hình đơn lẻ
+        # Panel (a): Single-frame permutation accuracy drop
         nx_da = [nx_imp[k]["d_acc_mean"] for k in single_keys]
         nx_da_s = [nx_imp[k]["d_acc_std"] for k in single_keys]
         in_da = [in_imp[k]["d_acc_mean"] for k in single_keys]
@@ -858,7 +884,8 @@ def plot_all_figures(
         for bars, errs, col in [(b1, in_da_s, "#1d4ed8"), (b2, nx_da_s, "#c2410c")]:
             for bar, er in zip(bars, errs):
                 v = bar.get_height()
-                ax1.text(bar.get_x() + bar.get_width() / 2, v + er + 0.35, f"-{v:.2f}%", ha="center", va="bottom", fontsize=8.4, fontweight="bold", color=col)
+                lbl_val = f"-{v:.2f}%" if v >= 0 else f"+{-v:.2f}%"
+                ax1.text(bar.get_x() + bar.get_width() / 2, max(v, 0) + er + 0.35, lbl_val, ha="center", va="bottom", fontsize=8.4, fontweight="bold", color=col)
 
         ax1.set_xticks(x1)
         ax1.set_xticklabels(single_keys, fontsize=9.8, fontweight="bold")
@@ -868,7 +895,7 @@ def plot_all_figures(
         ax1.grid(axis="y", linestyle="--", alpha=0.45)
         ax1.legend(loc="upper left", fontsize=8.8, frameon=True)
 
-        # Panel (b): Nhóm khung hình quá khứ vs cận hiện tại & Chứng minh cần 4 khung hình (ΔAcc & ΔCSI Heavy+)
+        # Panel (b): Multi-frame group permutation drops
         group_keys = [
             "Quá khứ sớm {t0, t3}",
             "Cận hiện tại {t10, t13}",
@@ -886,7 +913,8 @@ def plot_all_figures(
         for bars, errs, col in [(bg1, nx_g_acc_s, "#047857"), (bg2, nx_g_csi_s, "#b91c1c")]:
             for bar, er in zip(bars, errs):
                 v = bar.get_height()
-                ax2.text(bar.get_x() + bar.get_width() / 2, v + er + 0.85, f"-{v:.2f}%", ha="center", va="bottom", fontsize=8.6, fontweight="bold", color=col)
+                lbl_val = f"-{v:.2f}%" if v >= 0 else f"+{-v:.2f}%"
+                ax2.text(bar.get_x() + bar.get_width() / 2, max(v, 0) + er + 0.85, lbl_val, ha="center", va="bottom", fontsize=8.6, fontweight="bold", color=col)
 
         ax2.set_xticks(x2)
         ax2.set_xticklabels(group_lbls, fontsize=9.5, fontweight="bold")
@@ -900,30 +928,30 @@ def plot_all_figures(
         p_pfi = img_dir / "permutation_importance_24m.png"
         plt.savefig(p_pfi, dpi=300, bbox_inches="tight")
         plt.close(fig)
-        print(f"Saved: {p_pfi}")
+        print(f"[INFO] Saved figure: {p_pfi}")
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Phân tích thống kê nâng cao AS3179 cho đồ án Radar Nowcasting")
-    parser.add_argument("--B", type=int, default=10000, help="Số lần lặp Paired Bootstrap (mặc định: 10000)")
-    parser.add_argument("--B_auc", type=int, default=5000, help="Số lần lặp Bootstrap cho ROC-AUC Very heavy")
-    parser.add_argument("--skip_pfi", action="store_true", help="Bỏ qua Module 3 (PFI trên GPU)")
-    parser.add_argument("--load_pfi_json", action="store_true", help="Tái sử dụng kết quả PFI đã lưu trong JSON để vẽ lại hình nhanh")
-    parser.add_argument("--pfi_folds", type=str, default="0,4,8", help="Danh sách folds chạy PFI, ví dụ '0,4,8'")
-    parser.add_argument("--pfi_repeats", type=int, default=3, help="Số lần lặp hoán vị mỗi fold")
-    parser.add_argument("--batch_size", type=int, default=64, help="Batch size suy luận GPU cho PFI")
+    parser = argparse.ArgumentParser(description="Statistical analysis, probability calibration, and temporal PFI")
+    parser.add_argument("--B", type=int, default=10000, help="Bootstrap iterations (default: 10000)")
+    parser.add_argument("--B_auc", type=int, default=5000, help="Bootstrap iterations for Very heavy ROC-AUC")
+    parser.add_argument("--skip_pfi", action="store_true", help="Skip Module 3 (GPU PFI)")
+    parser.add_argument("--load_pfi_json", action="store_true", help="Reuse saved PFI metrics from JSON")
+    parser.add_argument("--pfi_folds", type=str, default="0,4,8", help="Comma-separated fold indices for PFI")
+    parser.add_argument("--pfi_repeats", type=int, default=3, help="Permutation repeats per fold")
+    parser.add_argument("--batch_size", type=int, default=64, help="GPU inference batch size for PFI")
     args = parser.parse_args()
 
     nex_dir = PROJECT_ROOT / "outputs" / "checkpoints_v3_24m"
     in_dir = PROJECT_ROOT / "outputs" / "checkpoints_v3_in22k_24m"
 
-    print("Đang nạp dữ liệu OOF 10-Fold của NEXRAD và ImageNet-22k (24 tháng)...")
+    print("[INFO] Loading 10-fold OOF predictions (NEXRAD and ImageNet-22k)")
     nex = load_oof_aligned(nex_dir)
     in22k = load_oof_aligned(in_dir)
 
-    assert np.array_equal(nex["indices"], in22k["indices"]), "Lỗi lệch chỉ số mẫu giữa 2 mô hình!"
-    assert np.array_equal(nex["targets"], in22k["targets"]), "Lỗi lệch nhãn mục tiêu giữa 2 mô hình!"
-    print(f"-> Khớp tuyệt đối 100% trên toàn bộ N = {len(nex['targets']):,} chuỗi mẫu OOF!")
+    assert np.array_equal(nex["indices"], in22k["indices"]), "OOF index mismatch between models"
+    assert np.array_equal(nex["targets"], in22k["targets"]), "OOF target mismatch between models"
+    print(f"[INFO] Aligned OOF samples: N={len(nex['targets']):,}")
 
     # Module 1: Paired Bootstrap
     boot_res, boot_diffs = run_paired_bootstrap(
@@ -947,15 +975,13 @@ def main():
     if args.load_pfi_json and out_json.exists():
         with open(out_json, "r", encoding="utf-8") as f:
             pfi_res = json.load(f).get("module3_pfi")
-        print("-> Đã nạp lại kết quả Module 3 (PFI) từ JSON để vẽ lại đồ thị.")
+        print(f"[INFO] Loaded cached PFI results from: {out_json}")
     elif not args.skip_pfi:
         folds = [int(x.strip()) for x in args.pfi_folds.split(",") if x.strip() != ""]
         pfi_res = run_temporal_pfi(folds=folds, n_repeats=args.pfi_repeats, batch_size=args.batch_size)
 
-    # Vẽ toàn bộ hình ảnh
     plot_all_figures(nex, in22k, boot_res, boot_diffs, cal_payload, pfi_res)
 
-    # Xuất báo cáo JSON đầy đủ
     full_report = {
         "n_samples": int(len(nex["targets"])),
         "nexrad_summary": {
@@ -976,7 +1002,7 @@ def main():
     }
     with open(out_json, "w", encoding="utf-8") as f:
         json.dump(full_report, f, indent=2, ensure_ascii=False)
-    print(f"\n==> ĐÃ LƯU TOÀN BỘ KẾT QUẢ THỐNG KÊ TẠI: {out_json}")
+    print(f"[INFO] Saved statistical summary: {out_json}")
 
 
 if __name__ == "__main__":

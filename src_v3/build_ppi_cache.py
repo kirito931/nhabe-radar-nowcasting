@@ -1,15 +1,4 @@
-"""
-================================================================================
-SRC_V3: TIỀN XỬ LÝ & ĐÓNG GÓI CACHE BỘ LỌC TRUNG VỊ (MEDIAN 5x5 + AUTOCONTRAST)
-================================================================================
-Mục đích:
-- Tiền xử lý 1 lần duy nhất toàn bộ ảnh PPI trong outputs/ppi bằng bộ lọc
-  MedianFilter(5) + ImageOps.autocontrast và lưu thành tệp nhị phân liên tục
-  uint8 (memory-mapped) để loại bỏ 100% nút thắt cổ chai CPU khi huấn luyện.
-- Đảm bảo tương đương toán học tuyệt đối (sai số = 0.00e+00 trên float32) nhờ
-  tính chất giao hoán của phép lật/xoay 90 độ với bộ lọc trung vị đối xứng 5x5.
-================================================================================
-"""
+"""Build uint8 memory-mapped cache for PPI images (5x5 median filter + autocontrast)."""
 from concurrent.futures import ProcessPoolExecutor
 import json
 from pathlib import Path
@@ -57,19 +46,17 @@ def build_cache(
     tmp_dat_path = dst_dir / f"{dat_name}.tmp"
     index_path = dst_dir / "ppi_index.json"
 
-    print("-> Đang quét toàn bộ ảnh PPI trong:", src_dir)
+    print(f"[INFO] Scanning PPI images in: {src_dir}")
     all_paths = sorted(src_dir.rglob("*.png"), key=lambda p: p.stem)
     n_imgs = len(all_paths)
     if n_imgs == 0:
-        raise RuntimeError(f"Không tìm thấy ảnh PNG nào trong {src_dir}")
+        raise RuntimeError(f"No PNG images found in {src_dir}")
 
     est_gb = n_imgs * 3 * 224 * 224 / (1024 ** 3)
-    print(f"-> Tìm thấy {n_imgs} ảnh PPI duy nhất. Kích thước cache uint8: {est_gb:.2f} GB")
+    print(f"[INFO] Found {n_imgs} images (estimated uint8 cache: {est_gb:.2f} GB)")
 
-    # Chuẩn bị mapping stem -> idx
     stem_to_idx = {p.stem: i for i, p in enumerate(all_paths)}
 
-    # Cấp phát tệp memmap tạm để tránh tạo index khi chưa hoàn tất
     if tmp_dat_path.exists():
         tmp_dat_path.unlink()
     mm = np.memmap(tmp_dat_path, dtype=np.uint8, mode="w+", shape=(n_imgs, 3, 224, 224))
@@ -79,7 +66,7 @@ def build_cache(
         end = min(start + chunk_size, n_imgs)
         chunks.append((start, [str(p) for p in all_paths[start:end]]))
 
-    print(f"-> Bắt đầu tiền xử lý song song với {num_workers} tiến trình CPU ({len(chunks)} lô)...")
+    print(f"[INFO] Building cache with {num_workers} workers ({len(chunks)} chunks)")
     done_count = 0
     last_print = time.time()
     with ProcessPoolExecutor(max_workers=num_workers) as executor:
@@ -91,13 +78,12 @@ def build_cache(
                 elapsed = time.time() - t0
                 rate = done_count / max(elapsed, 1e-6)
                 eta = (n_imgs - done_count) / max(rate, 1e-6)
-                print(f"   Tiến độ: {done_count:5d}/{n_imgs} ({pct:5.1f}%) | Tốc độ: {rate:.0f} ảnh/s | Còn lại: {eta:.0f}s")
+                print(f"[INFO] Progress: {done_count:5d}/{n_imgs} ({pct:5.1f}%) | {rate:.0f} img/s | ETA {eta:.0f}s")
                 last_print = time.time()
 
     mm.flush()
     del mm
 
-    # Đổi tên sang tệp chính thức và ghi index nguyên tử
     if dat_path.exists():
         dat_path.unlink()
     tmp_dat_path.rename(dat_path)
@@ -112,11 +98,7 @@ def build_cache(
         json.dump(meta, f)
 
     total_time = time.time() - t0
-    print("=" * 75)
-    print(f"HOÀN TẤT CACHE PPI TRONG {total_time:.1f} GIÂY!")
-    print(f"-> File Cache : {dat_path} ({dat_path.stat().st_size / (1024**3):.2f} GB)")
-    print(f"-> File Index : {index_path}")
-    print("=" * 75)
+    print(f"[INFO] Cache ready in {total_time:.1f}s -> {dat_path} ({dat_path.stat().st_size / (1024**3):.2f} GB), index={index_path}")
 
 
 if __name__ == "__main__":

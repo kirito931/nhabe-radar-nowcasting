@@ -1,20 +1,4 @@
-"""
-================================================================================
-SRC_V3: GIAI ĐOẠN 1 - TIỀN HUẤN LUYỆN TRÊN DỮ LIỆU NOAA NEXRAD V2 (RADAR PRE-TRAINING)
-================================================================================
-Mục đích:
-- Huấn luyện tiền kỳ mạng ConvNeXt-B (12 kênh) trên kho dữ liệu radar nhiệt đới mở
-  NOAA NEXRAD đa trạm (TJUA, KAMX, KBYX, PGUA) đồng nhất thang màu & công thức nhãn Nhà Bè.
-- Khởi tạo từ trọng số ImageNet-22k (Meta AI) và tiếp tục huấn luyện (Continued Pre-training).
-- Tự động kích hoạt bộ đệm Memmap Cache (`outputs/nexrad_cached`) nếu có để đạt tốc độ ~10x.
-- Tích hợp AMP FP16, Gradient Accumulation và Composite Early Stopping (Harmonic).
-- Kết quả lưu mặc định: `outputs/checkpoints_v3/convnext_nexrad_v2_pretrained.pth`.
-
-CÁCH CHẠY:
-----------
-python src_v3/pretrain_nexrad.py --epochs 25 --patience 6 --batch_size 12 --accum_steps 3
-================================================================================
-"""
+"""Stage-1 domain pretraining of 12-channel ConvNeXt-B on NOAA NEXRAD Level II sequences."""
 import argparse
 from pathlib import Path
 import sys
@@ -77,8 +61,8 @@ def pretrain_on_nexrad(
 
     csv_path = Path(metadata_csv) if Path(metadata_csv).is_absolute() else PROJECT_ROOT / metadata_csv
     if not csv_path.exists():
-        print(f"\n[LỖI] Không tìm thấy file dữ liệu NEXRAD tại: {csv_path}")
-        print("Vui lòng chạy trước: python src_v3/nexrad_downloader.py --preset tropical_medium\n")
+        print(f"[ERR] NEXRAD metadata CSV not found: {csv_path}")
+        print("[INFO] Run first: python src_v3/nexrad_downloader.py --preset tropical_xlarge")
         return
 
     if cache_dir is None:
@@ -113,13 +97,14 @@ def pretrain_on_nexrad(
     train_dataset = RadarSequenceDataset(train_df, is_train=True, target_col=target_col, cache_dir=resolved_cache)
     val_dataset = RadarSequenceDataset(val_df, is_train=False, target_col=target_col, cache_dir=resolved_cache)
 
-    print("=" * 80)
-    print(f"[SRC_V3] BẮT ĐẦU TIỀN HUẤN LUYỆN RADAR (STAGE 1) TRÊN: {device}")
-    print(f"-> File dữ liệu       : {csv_path.name} ({len(df)} chuỗi | Train={len(train_df)}, Val={len(val_df)})")
-    print(f"-> Memmap Cache       : {'BẬT (' + str(resolved_cache) + ')' if train_dataset.use_memmap else 'TẮT (đọc PNG trực tiếp)'}")
-    print(f"-> Số Epochs tối đa   : {epochs} (Patience: {patience}) | LR: {base_lr:.1e}")
-    print(f"-> Checkpoint đầu ra  : {best_ckpt_path}")
-    print("=" * 80)
+    print(
+        f"[INFO] Stage-1 NEXRAD pretraining | device={device} | data={csv_path.name} "
+        f"(total={len(df)}, train={len(train_df)}, val={len(val_df)})"
+    )
+    print(
+        f"[INFO] cache={'memmap:' + str(resolved_cache) if train_dataset.use_memmap else 'png'} | "
+        f"epochs={epochs}, patience={patience}, lr={base_lr:.1e}, out={best_ckpt_path}"
+    )
 
     loader_extra = {}
     if num_workers > 0:
@@ -244,21 +229,20 @@ def pretrain_on_nexrad(
         )
 
         if early_stopper.early_stop:
-            print(f"\n-> [Early Stopping] Dừng sớm tại epoch {epoch} theo tiêu chí Harmonic.")
+            print(f"[INFO] Early stopping triggered at epoch {epoch} (harmonic).")
             break
 
     pd.DataFrame(history).to_csv(history_path, index=False)
     total_time = (time.time() - start_time) / 60
-    print("\n" + "=" * 80)
-    print(f"HOÀN THÀNH TIỀN HUẤN LUYỆN RADAR TRONG: {total_time:.1f} phút")
-    print(f"-> Best Val Acc: {early_stopper.best_acc:.2f}% | Best Val Macro F1: {early_stopper.best_f1:.2f}% | Best Harmonic: {early_stopper.best_score:.2f}%")
+    print(f"\n[INFO] Finished NEXRAD pretraining in {total_time:.1f}m | best_acc={early_stopper.best_acc:.2f}% | best_f1={early_stopper.best_f1:.2f}% | best_harmonic={early_stopper.best_score:.2f}%")
     if best_targets is not None:
         present = sorted(np.unique(np.concatenate([best_targets, best_preds])).tolist())
         names = [CLASS_NAMES[i] for i in present]
-        print("\nClassification Report trên tập Validation (best checkpoint):")
+        print("Validation classification report (best checkpoint):")
         print(classification_report(best_targets, best_preds, labels=present, target_names=names, digits=4, zero_division=0))
-    print(f"-> File trọng số đã lưu: {best_ckpt_path}")
-    print("=" * 80)
+        print(f"[INFO] Saved checkpoint: {best_ckpt_path}")
+    else:
+        print("[WARN] No best checkpoint was saved.")
 
 
 if __name__ == "__main__":

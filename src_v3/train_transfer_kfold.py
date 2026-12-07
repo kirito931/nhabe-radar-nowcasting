@@ -1,29 +1,4 @@
-"""
-================================================================================
-SRC_V3: GIAI ĐOẠN 2 - HUẤN LUYỆN CHUYỂN GIAO 10-FOLD CV TRÊN TRẠM NHÀ BÈ
-================================================================================
-Mục đích:
-- Thực hiện học chuyển giao (Transfer Learning) từ trọng số radar NOAA NEXRAD
-  (hoặc ImageNet-22k đối chứng) sang kho dữ liệu thực nghiệm trạm Nhà Bè.
-- Tích hợp tiêu chí dừng kết hợp mới (Composite / Harmonic Early Stopping):
-  Score = (2 * Accuracy * Macro_F1) / (Accuracy + Macro_F1)
-  -> Triệt tiêu hiện tượng mô hình bỏ rơi các lớp dông cực đoan hiếm gặp để tối ưu Accuracy.
-- Tích hợp Tốc độ học phân tầng (Differential Learning Rate):
-  * Giữ gìn các đặc trưng khí tượng đã học ở tầng Backbone.
-  * Tối ưu nhanh lớp Head 5 cấp độ thời tiết trạm Nhà Bè.
-
-CÁCH CHẠY (CHỈ CHẠY KHI TERMINAL HIỆN TẠI ĐÃ RẢNH):
----------------------------------------------------
-1. Chạy từng Fold độc lập:
-   python src_v3/train_transfer_kfold.py --fold 0 --early_stop_metric harmonic --epochs 35 --patience 8
-
-2. Chạy tự động toàn bộ 10 Folds mốc +2h với Học chuyển giao NEXRAD:
-   python src_v3/train_transfer_kfold.py --horizon 2h --run_all --pretrained_mode nexrad_transfer
-
-3. Chạy tự động toàn bộ 10 Folds mốc +2h với chuẩn đối chứng ImageNet-22k + Harmonic:
-   python src_v3/train_transfer_kfold.py --horizon 2h --run_all --pretrained_mode in22k --early_stop_metric harmonic
-================================================================================
-"""
+"""Stage-2 Stratified K-Fold transfer learning on Nha Be radar dataset."""
 import argparse
 from pathlib import Path
 import sys
@@ -92,18 +67,15 @@ def train_single_fold_v3(
         if default_nexrad_ckpt.exists():
             checkpoint_path = str(default_nexrad_ckpt)
         else:
-            print(f"[Thông báo] Chưa có checkpoint NEXRAD ({default_nexrad_ckpt.name}). Tự động fallback về ImageNet-22k.")
+            print(f"[WARN] NEXRAD checkpoint not found ({default_nexrad_ckpt.name}); falling back to in22k.")
             pretrained_mode = "in22k"
 
-    print("\n" + "=" * 80)
-    print(f"[SRC_V3] BẮT ĐẦU HUẤN LUYỆN FOLD {fold_idx}/{k-1} (MỐC +{horizon}) TRÊN: {device}")
-    print(f"-> Thư mục lưu Checkpoint  : {save_path}")
-    print(f"-> Chế độ Pretrained       : {pretrained_mode.upper()}")
-    print(f"-> Tiêu chí Early Stopping : {early_stop_metric.upper()} (Patience = {patience})")
-    print(f"-> Cơ chế Loss             : {loss_type.upper()}")
-    print(f"-> Tốc độ học phân tầng    : Backbone = {base_lr * backbone_lr_factor:.2e} | Head = {base_lr:.2e}")
-    print(f"-> Batch Size              : {batch_size} (Tích lũy {accum_steps} bước -> Effective = {batch_size * accum_steps}) | Workers = {num_workers}")
-    print("=" * 80)
+    print(
+        f"\n[INFO] Fold {fold_idx}/{k-1} (+{horizon}) | device={device} | mode={pretrained_mode} | "
+        f"stop={early_stop_metric} (patience={patience}) | loss={loss_type} | "
+        f"lr=(bb:{base_lr * backbone_lr_factor:.2e}, head:{base_lr:.2e}) | "
+        f"batch={batch_size}x{accum_steps} | workers={num_workers} | out={save_path}"
+    )
 
     best_ckpt_path = save_path / f"best_model_v3_fold_{fold_idx}.pth"
     history_path = save_path / f"history_v3_fold_{fold_idx}.csv"
@@ -280,7 +252,7 @@ def train_single_fold_v3(
         )
 
         if early_stopper.early_stop:
-            print(f"\n-> [Early Stopping] Kích hoạt dừng sớm tại epoch {epoch} theo tiêu chí: {early_stop_metric.upper()}.")
+            print(f"[INFO] Early stopping triggered at epoch {epoch} ({early_stop_metric}).")
             break
 
     pd.DataFrame(history).to_csv(history_path, index=False)
@@ -292,13 +264,11 @@ def train_single_fold_v3(
     )
 
     total_time = (time.time() - start_time) / 60
-    print("\n" + "=" * 80)
-    print(f"HOÀN THÀNH HUẤN LUYỆN FOLD {fold_idx} TRONG: {total_time:.1f} phút")
-    print(f"-> Best Acc     : {best_val_acc:.2f}%")
-    print(f"-> Best Macro F1: {best_val_f1:.2f}%")
-    print(f"-> Best Harmonic: {best_val_harmonic:.2f}%")
-    print(f"-> Checkpoint   : {best_ckpt_path.name}")
-    print("=" * 80)
+    print(
+        f"[INFO] Fold {fold_idx} done in {total_time:.1f}m | "
+        f"acc={best_val_acc:.2f}%, f1={best_val_f1:.2f}%, harmonic={best_val_harmonic:.2f}% | "
+        f"ckpt={best_ckpt_path.name}"
+    )
 
     del model, optimizer, scheduler, scaler, criterion, train_loader, val_loader
     import gc
@@ -329,10 +299,7 @@ def run_all_folds_v3(
     metadata_csv: str = None
 ):
     save_path = _resolve_save_path(save_dir=save_dir, horizon=horizon)
-    print("\n" + "#" * 80)
-    print(f"# SRC_V3: BẮT ĐẦU CHẠY FOLDS {start_fold}..{k-1} (MỐC +{horizon}) | {pretrained_mode.upper()} & {early_stop_metric.upper()}")
-    print(f"# Thư mục Checkpoint: {save_path}")
-    print("#" * 80)
+    print(f"\n[INFO] Running folds {start_fold}..{k-1} (+{horizon}) | mode={pretrained_mode} | stop={early_stop_metric} | out={save_path}")
 
     acc_list = []
     f1_list = []
@@ -350,7 +317,7 @@ def run_all_folds_v3(
             acc = accuracy_score(t, p) * 100
             f1 = f1_score(t, p, average="macro") * 100
             h_score = CompositeEarlyStopping.compute_harmonic_score(acc, f1)
-            print(f"-> [Skip Fold {fold}] Đã hoàn tất trước đó (Acc: {acc:.2f}% | F1: {f1:.2f}% | Harmonic: {h_score:.2f}%). Bỏ qua!")
+            print(f"[INFO] Skipping fold {fold} (acc={acc:.2f}%, f1={f1:.2f}%, harmonic={h_score:.2f}%)")
             acc_list.append(acc)
             f1_list.append(f1)
             harmonic_list.append(h_score)
@@ -378,13 +345,16 @@ def run_all_folds_v3(
         f1_list.append(f1)
         harmonic_list.append(h_score)
 
-    print("\n" + "=" * 80)
-    print(f"TỔNG KẾT KẾT QUẢ V3 ({len(acc_list)} FOLDS TỪ {start_fold} ĐẾN {k-1} - MỐC +{horizon}):")
-    ddof = 1 if len(acc_list) > 1 else 0
-    print(f"-> Accuracy Trung bình : {np.mean(acc_list):.2f}% ± {np.std(acc_list, ddof=ddof):.2f}%")
-    print(f"-> Macro F1 Trung bình : {np.mean(f1_list):.2f}% ± {np.std(f1_list, ddof=ddof):.2f}%")
-    print(f"-> Harmonic Trung bình : {np.mean(harmonic_list):.2f}% ± {np.std(harmonic_list, ddof=ddof):.2f}%")
-    print("=" * 80)
+    if acc_list:
+        ddof = 1 if len(acc_list) > 1 else 0
+        print(
+            f"\n[INFO] Summary ({len(acc_list)} folds {start_fold}..{k-1}, +{horizon}): "
+            f"Acc={np.mean(acc_list):.2f}%+/-{np.std(acc_list, ddof=ddof):.2f}% | "
+            f"MacroF1={np.mean(f1_list):.2f}%+/-{np.std(f1_list, ddof=ddof):.2f}% | "
+            f"Harmonic={np.mean(harmonic_list):.2f}%+/-{np.std(harmonic_list, ddof=ddof):.2f}%"
+        )
+    else:
+        print("[WARN] No folds completed.")
 
 
 if __name__ == "__main__":
