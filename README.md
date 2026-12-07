@@ -67,7 +67,7 @@ pip install -r requirements.txt
 pip install nexradaws
 ```
 
-### Quy trình chạy thực nghiệm chuẩn (`src_v3`)
+### Quy trình chạy thực nghiệm
 ```bash
 # 1. Tiền xử lý tệp RAW SIGMET và xuất ảnh PPI 224x224
 python src_v3/preprocess_pipeline.py --raw_dirs E:/2024 E:/2025 --workers 8
